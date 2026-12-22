@@ -1,0 +1,26 @@
+{
+  "name": "link",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-browser, zero-runtime-dependency TypeScript LinkedIn RESTful API gateway and session pool.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./cloudflare": "./src/adapters/cloudflare.ts",
+    "./supabase": "./src/adapters/supabase.ts",
+    "./node": "./src/adapters/node.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node --experimental-strip-types src/adapters/node.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.9.3"
+  }
+}

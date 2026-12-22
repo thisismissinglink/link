@@ -1,0 +1,55 @@
+import { type LinkApp, createLinkApp } from "../api/app.js";
+import type { D1DatabaseLike } from "../storage/types.js";
+import {
+  type ConfigFromEnvOverrides,
+  type LinkEnv,
+  configFromEnv,
+  envSignature,
+} from "./env.js";
+
+/** Structural Cloudflare Workers `env` shape (zero dependency on `@cloudflare/workers-types`). */
+export interface CloudflareEnv extends LinkEnv {
+  DB?: D1DatabaseLike;
+}
+
+export interface CloudflareHandler {
+  fetch(request: Request, env: CloudflareEnv): Promise<Response>;
+}
+
+/**
+ * Creates a Cloudflare Workers fetch handler that lazily constructs and caches
+ * a `LinkApp` instance per isolate/env configuration.
+ */
+export function createCloudflareHandler(
+  overrides: ConfigFromEnvOverrides = {},
+): CloudflareHandler {
+  let cached:
+    | { env: CloudflareEnv; db: D1DatabaseLike | undefined; sig: string; app: LinkApp }
+    | undefined;
+
+  return {
+    async fetch(request: Request, env: CloudflareEnv): Promise<Response> {
+      const db = env.DB;
+      const sig = envSignature(env);
+
+      if (!cached || (cached.env !== env && (cached.db !== db || cached.sig !== sig))) {
+        const config = configFromEnv(env, {
+          ...(db ? { d1: db } : {}),
+          ...overrides,
+        });
+        cached = {
+          env,
+          db,
+          sig,
+          app: createLinkApp(config),
+        };
+      }
+
+      return cached.app.fetch(request);
+    },
+  };
+}
+
+const defaultHandler = createCloudflareHandler();
+
+export default defaultHandler;

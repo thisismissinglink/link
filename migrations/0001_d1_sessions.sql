@@ -10,7 +10,7 @@
 CREATE TABLE IF NOT EXISTS session_versions (
   version_id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,
-  payload TEXT,
+  payload TEXT CHECK (payload IS NULL OR json_valid(payload)),
   valid INTEGER NOT NULL DEFAULT 1 CHECK (valid IN (0, 1)),
   imported_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   last_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -26,3 +26,6 @@ CREATE INDEX IF NOT EXISTS session_versions_order
 
 CREATE INDEX IF NOT EXISTS session_versions_list_order
   ON session_versions(valid, imported_at DESC, version_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_session_versions_valid_version
+  ON session_versions (valid, version_id ASC);

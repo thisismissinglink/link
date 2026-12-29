@@ -30,3 +30,8 @@ CREATE INDEX IF NOT EXISTS session_versions_order
 
 CREATE INDEX IF NOT EXISTS session_versions_list_order
   ON session_versions(valid, imported_at DESC, version_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_session_versions_valid_version
+  ON session_versions (valid, version_id ASC);
+
+ALTER TABLE session_versions ENABLE ROW LEVEL SECURITY;

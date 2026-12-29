@@ -22,7 +22,7 @@ const ALL_OPERATIONS: readonly SiteOperation[] = [
 ];
 
 /**
- * Creates an interchangeable LinkedIn SiteProvider exposing all 57 operations
+ * Creates an interchangeable LinkedIn SiteProvider exposing all 63 operations
  * (guest HTML job search/detail, Voyager REST/GraphQL, feed, search, and social actions).
  */
 export function createLinkedInProvider(baseUrl: string = DEFAULT_LINKEDIN_BASE_URL): SiteProvider {

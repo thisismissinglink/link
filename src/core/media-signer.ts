@@ -5,6 +5,10 @@ import {
   hmacSign,
   hmacVerify,
 } from "../crypto.js";
+import { LinkError } from "../errors.js";
+
+const MEDIA_SIGNER_KEY_DOMAIN = "link:media-signer:v1";
+const MAX_MEDIA_TTL_SECONDS = 30 * 24 * 3600;
 
 export interface MediaSignerOptions {
   /** Shared secret used to derive the HMAC-SHA256 key across replicas. */
@@ -24,16 +28,21 @@ export interface SignedMediaParams {
  * Multi-instance-safe HMAC-SHA256 signer and verifier for proxied media URLs.
  */
 export class MediaSigner {
+  readonly ephemeralSecret: boolean;
   private readonly keyPromise: Promise<CryptoKey>;
   private readonly now: () => number;
 
   constructor(options: MediaSignerOptions = {}) {
-    this.keyPromise = deriveHmacKey(options.secret);
+    this.ephemeralSecret = (options.secret?.trim() ?? "").length === 0;
+    this.keyPromise = deriveHmacKey(options.secret, MEDIA_SIGNER_KEY_DOMAIN);
     this.now = options.now ?? (() => Date.now());
   }
 
   async sign(rawUrl: string, ttlSeconds: number): Promise<SignedMediaParams> {
-    const ttl = Math.max(1, Math.floor(ttlSeconds));
+    if (typeof ttlSeconds !== "number" || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
+      throw new LinkError("invalid_request", "ttlSeconds must be a positive finite number");
+    }
+    const ttl = Math.min(MAX_MEDIA_TTL_SECONDS, Math.max(1, Math.floor(ttlSeconds)));
     const exp = Math.floor(this.now() / 1000) + ttl;
     const key = await this.keyPromise;
     const signature = await hmacSign(key, `${exp}.${rawUrl}`);

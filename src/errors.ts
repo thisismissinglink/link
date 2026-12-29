@@ -13,7 +13,9 @@ export type LinkErrorCode =
   | "invalid_media_url"
   | "invalid_key"
   | "invalid_ciphertext"
+  | "method_not_allowed"
   | "payload_too_large"
+  | "unsupported_media_type"
   | "media_too_large"
   | "media_fetch_failed"
   | "auth_required"
@@ -21,10 +23,13 @@ export type LinkErrorCode =
   | "login_failed"
   | "login_challenge"
   | "not_found"
+  | "account_not_found"
   | "session_not_found"
+  | "duplicate_account"
   | "empty_sessions"
   | "unknown_operation"
   | "rate_limited"
+  | "request_aborted"
   | "no_available_session"
   | "contract_violation"
   | "upstream_error"
@@ -53,8 +58,10 @@ const STATUS_TITLES: Record<number, string> = {
   405: "Method Not Allowed",
   409: "Conflict",
   413: "Payload Too Large",
+  415: "Unsupported Media Type",
   422: "Unprocessable Entity",
   429: "Too Many Requests",
+  499: "Client Closed Request",
   500: "Internal Server Error",
   502: "Bad Gateway",
   503: "Service Unavailable",
@@ -88,13 +95,19 @@ export function defaultStatusForCode(code: string): number {
     case "session_not_found":
     case "unknown_operation":
       return 404;
+    case "method_not_allowed":
+      return 405;
     case "duplicate_account":
       return 409;
     case "payload_too_large":
     case "media_too_large":
       return 413;
+    case "unsupported_media_type":
+      return 415;
     case "rate_limited":
       return 429;
+    case "request_aborted":
+      return 499;
     case "no_available_session":
       return 503;
     case "timeout":
@@ -129,13 +142,17 @@ export interface LinkErrorOptions {
 }
 
 export class LinkError extends Error {
-  readonly code: string;
+  readonly code: LinkErrorCode | (string & {});
   readonly status: number;
   readonly retryable: boolean;
   readonly loginUrl?: string;
   readonly retryAfter?: number;
 
-  constructor(code: string, message: string, options: LinkErrorOptions = {}) {
+  constructor(
+    code: LinkErrorCode | (string & {}),
+    message: string,
+    options: LinkErrorOptions = {},
+  ) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "LinkError";
     this.code = code;
@@ -168,17 +185,12 @@ export function toLinkError(error: unknown): LinkError {
   if (error instanceof LinkError) {
     return error;
   }
-  if (error instanceof Error) {
-    // Support prefixed messages like "invalid_params: slug is required"
-    const match = /^([a-z][a-z0-9_]*):\s*(.+)$/i.exec(error.message);
-    if (match) {
-      const code = (match[1] ?? "").toLowerCase();
-      const detail = (match[2] ?? "").trim();
-      return new LinkError(code, detail, { cause: error });
-    }
-    if (error.name === "AbortError" || error.name === "TimeoutError") {
-      return new LinkError("upstream_timeout", "upstream request timed out", { cause: error });
-    }
+  if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+    return new LinkError("upstream_timeout", "upstream request timed out", { cause: error });
   }
-  return new LinkError("internal_error", "internal server error", { status: 500, retryable: false });
+  return new LinkError("internal_error", "internal server error", {
+    status: 500,
+    retryable: false,
+    cause: error,
+  });
 }

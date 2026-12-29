@@ -2,15 +2,29 @@ import { LinkError } from "./errors.js";
 
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
 const CIPHER_VERSION = "v1";
+const BASE64_CHUNK_SIZE = 8192;
+const DEFAULT_AES_GCM_DOMAIN = "link:aes-gcm:v1";
+const DEFAULT_HMAC_DOMAIN = "link:hmac-sha256:v1";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+function toBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return bytes as Uint8Array<ArrayBuffer>;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
+}
+
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, i + BASE64_CHUNK_SIZE);
+    binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
   }
   return btoa(binary);
 }
@@ -42,6 +56,9 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 export function hexToBytes(value: string): Uint8Array {
+  if (value.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(value)) {
+    throw new Error("invalid hex string");
+  }
   const out = new Uint8Array(value.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
@@ -60,10 +77,8 @@ export function randomHex(byteLength: number): string {
 }
 
 export async function sha256Bytes(input: string | Uint8Array): Promise<Uint8Array> {
-  const data = typeof input === "string" ? encoder.encode(input) : input;
-  const buf = new Uint8Array(data.byteLength);
-  buf.set(data);
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  const data = typeof input === "string" ? encoder.encode(input) : toBufferSource(input);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
 }
 
 export async function sha256Hex(input: string | Uint8Array): Promise<string> {
@@ -105,41 +120,85 @@ export async function importAesGcmKey(raw: string, label = "CREDENTIAL_KEY"): Pr
   if (bytes.length !== KEY_BYTES) {
     throw new LinkError("invalid_key", `${label} must decode to ${KEY_BYTES} bytes`, { status: 500 });
   }
-  const keyBuf = new Uint8Array(KEY_BYTES);
-  keyBuf.set(bytes);
-  return crypto.subtle.importKey("raw", keyBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return crypto.subtle.importKey(
+    "raw",
+    toBufferSource(bytes),
+    { name: "AES-GCM" },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+async function deriveHkdfKey(
+  secret: string | undefined,
+  domain: string,
+  derivedKeyType: AesDerivedKeyParams | HmacKeyGenParams,
+  keyUsages: KeyUsage[],
+): Promise<CryptoKey> {
+  const trimmed = secret?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return crypto.subtle.importKey(
+      "raw",
+      toBufferSource(randomBytes(KEY_BYTES)),
+      derivedKeyType,
+      false,
+      keyUsages,
+    );
+  }
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(trimmed),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(0),
+      info: encoder.encode(domain),
+    },
+    baseKey,
+    derivedKeyType,
+    false,
+    keyUsages,
+  );
 }
 
 /**
- * Derives a deterministic 32-byte AES-256-GCM key from an arbitrary secret string (via SHA-256),
- * or generates a fresh ephemeral random key when secret is omitted.
+ * Derives a domain-separated 32-byte AES-256-GCM key from an arbitrary secret string (via HKDF-SHA256),
+ * or generates a fresh ephemeral random key when secret is omitted or blank.
  */
-export async function deriveAesGcmKey(secret?: string): Promise<CryptoKey> {
-  const raw = secret && secret.length > 0 ? await sha256Bytes(secret) : randomBytes(KEY_BYTES);
-  const keyBuf = new Uint8Array(KEY_BYTES);
-  keyBuf.set(raw);
-  return crypto.subtle.importKey("raw", keyBuf, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-}
-
-/**
- * Derives an HMAC-SHA256 CryptoKey from an arbitrary secret string (via SHA-256),
- * or generates a fresh ephemeral random key when secret is omitted.
- */
-export async function deriveHmacKey(secret?: string): Promise<CryptoKey> {
-  const raw = secret && secret.length > 0 ? await sha256Bytes(secret) : randomBytes(KEY_BYTES);
-  const keyBuf = new Uint8Array(KEY_BYTES);
-  keyBuf.set(raw);
-  return crypto.subtle.importKey("raw", keyBuf, { name: "HMAC", hash: "SHA-256" }, false, [
-    "sign",
-    "verify",
+export async function deriveAesGcmKey(
+  secret?: string,
+  domain = DEFAULT_AES_GCM_DOMAIN,
+): Promise<CryptoKey> {
+  return deriveHkdfKey(secret, domain, { name: "AES-GCM", length: KEY_BYTES * 8 }, [
+    "encrypt",
+    "decrypt",
   ]);
 }
 
+/**
+ * Derives a domain-separated HMAC-SHA256 CryptoKey from an arbitrary secret string (via HKDF-SHA256),
+ * or generates a fresh ephemeral random key when secret is omitted or blank.
+ */
+export async function deriveHmacKey(
+  secret?: string,
+  domain = DEFAULT_HMAC_DOMAIN,
+): Promise<CryptoKey> {
+  return deriveHkdfKey(
+    secret,
+    domain,
+    { name: "HMAC", hash: "SHA-256", length: KEY_BYTES * 8 },
+    ["sign", "verify"],
+  );
+}
+
 export async function hmacSign(key: CryptoKey, data: string | Uint8Array): Promise<Uint8Array> {
-  const bytes = typeof data === "string" ? encoder.encode(data) : data;
-  const buf = new Uint8Array(bytes.byteLength);
-  buf.set(bytes);
-  return new Uint8Array(await crypto.subtle.sign("HMAC", key, buf));
+  const bytes = typeof data === "string" ? encoder.encode(data) : toBufferSource(data);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes));
 }
 
 export async function hmacVerify(
@@ -157,20 +216,11 @@ export async function encryptSecret(
   plaintext: string,
   aad: string,
 ): Promise<string> {
-  const iv = randomBytes(IV_BYTES);
-  const ivBuf = new Uint8Array(IV_BYTES);
-  ivBuf.set(iv);
-  const aadBytes = encoder.encode(aad);
-  const aadBuf = new Uint8Array(aadBytes.byteLength);
-  aadBuf.set(aadBytes);
-  const ptBytes = encoder.encode(plaintext);
-  const ptBuf = new Uint8Array(ptBytes.byteLength);
-  ptBuf.set(ptBytes);
-
+  const iv = toBufferSource(randomBytes(IV_BYTES));
   const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: ivBuf, additionalData: aadBuf },
+    { name: "AES-GCM", iv, additionalData: encoder.encode(aad) },
     key,
-    ptBuf,
+    encoder.encode(plaintext),
   );
   return `${CIPHER_VERSION}.${bytesToBase64(iv)}.${bytesToBase64(new Uint8Array(ciphertext))}`;
 }
@@ -193,21 +243,18 @@ export async function decryptSecret(
   } catch {
     throw new LinkError("invalid_ciphertext", "stored credential is malformed", { status: 500 });
   }
-  if (iv.length !== IV_BYTES || ciphertext.length <= 16) {
+  if (iv.length !== IV_BYTES || ciphertext.length < GCM_TAG_BYTES) {
     throw new LinkError("invalid_ciphertext", "stored credential is malformed", { status: 500 });
   }
-  const ivBuf = new Uint8Array(IV_BYTES);
-  ivBuf.set(iv);
-  const ctBuf = new Uint8Array(ciphertext.byteLength);
-  ctBuf.set(ciphertext);
-  const aadBytes = encoder.encode(aad);
-  const aadBuf = new Uint8Array(aadBytes.byteLength);
-  aadBuf.set(aadBytes);
   try {
     const plaintext = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: ivBuf, additionalData: aadBuf },
+      {
+        name: "AES-GCM",
+        iv: toBufferSource(iv),
+        additionalData: encoder.encode(aad),
+      },
       key,
-      ctBuf,
+      toBufferSource(ciphertext),
     );
     return decoder.decode(plaintext);
   } catch {

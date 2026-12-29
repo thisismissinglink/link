@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-29
+
+### Added
+
+- **Segment Radix Trie Router** (`src/api/router.ts`): replaced linear dynamic route scanning with `O(K)` trie lookup, static-over-param priority, deferred path parameter percent-decoding, automatic `HEAD` fallback to `GET` with body stripping, and accurate `Allow` aggregation across static and dynamic routes.
+- **Modular API architecture** (`src/api/`): decoupled the monolithic `app.ts` into `validation.ts`, `execution.ts` (`AppContext`), and 8 domain route modules under `src/api/routes/` (`system`, `auth`, `profiles`, `orgs`, `jobs`, `posts`, `search`, `social`).
+- **Stricter auth rate limiting & proxy trust controls**: added `authRateLimitPerMinute`, `authRateLimitBurst`, `trustProxy` (wired from `LINK_TRUST_PROXY`), and `LinkApp.close()`.
+- **Enhanced OpenAPI 3.1.0 spec** (`src/api/openapi.ts`): added `CookieAuth`, unique `operationId`s across all 65 routes, typed request body schemas in `components.schemas`, complete query parameters and enums, `If-None-Match` / `304 Not Modified` responses on cacheable routes, and binary/JSON response schemas for raw routes.
+
+### Changed
+
+- **Cache-key pollution prevention**: every cached route now passes an explicit query parameter allowlist to `buildCacheKey()`, and `/v1/profiles/{slug}` normalizes `include` ordering so equivalent requests share cache entries; omitted empty `ETag` headers on cache bypass.
+- **CORS compliance** (`src/api/cors.ts`): always emits `Vary: Origin` when CORS is enabled, allows disabling CORS with `corsOrigins: []`, supports `https://localhost`, and advertises accurate `ALLOW_METHODS` (`GET, HEAD, POST, DELETE, OPTIONS`).
+- **Media endpoint hardening** (`/v1/media`): clamps `Cache-Control` `max-age` to remaining signature `exp` TTL, adds `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, and `Content-Disposition: attachment` for `application/pdf` and `application/octet-stream`.
+- **Resilient job & profile handlers**: `GET /v1/jobs/{id}` now falls back to guest `jobs.get` on pooled `auth_required` and `rate_limited` errors; `GET /v1/profiles/{slug}?include=...` resolves `public_identifier` when invoked with a `urn:li:fsd_profile:` URN and forwards pagination params.
+
+### Fixed
+
+- **Security & HTTP compliance**: enforced `Content-Type: application/json` (`415`) and fatal UTF-8 decoding (`400`) in `readJsonBody()`, prevented prototype pollution in `parseQueryParams()`, stopped merging arbitrary query params into POST bodies, forced `session.mailboxUrn` on mailbox routes, cleared both `link_session` and legacy `wayfarer_session` on logout, bounded `ttl_seconds` to prevent `Date` overflow `500`s, emitted `WWW-Authenticate: Bearer` on `401` and `method_not_allowed` on `405`, moved `new URL()` inside the error boundary, and routed `OPTIONS` through the router before returning `204`/`404`.
+- **OpenAPI accuracy**: fixed optional vs. required request body flags on `/v1/posts/{id}/reactions`, `/v1/network/invitations/{id}/respond`, and `/v1/messaging/seen`, and corrected `Problem.retry_after` type to `number`.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added
@@ -51,5 +72,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Optional runtime adapters** (`src/adapters/`) for Edge Fetch runtimes and Node.js 22+.
 - **CI/CD workflows** (`.github/workflows/ci.yml`, `.github/workflows/deploy.yml`) for continuous verification and automated deployment.
 
+[1.2.0]: https://github.com/thisismissinglink/link/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/thisismissinglink/link/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/thisismissinglink/link/releases/tag/v1.0.0

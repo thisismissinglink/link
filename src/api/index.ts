@@ -5,6 +5,41 @@ export {
 } from "./app.js";
 
 export {
+  createAppContext,
+  parseAllowedQueryParams,
+  toSiteCredentials,
+  type AppContext,
+  type AuthOpOptions,
+  type CachePolicy,
+  type CachedOpOptions,
+  type CreateAppContextDeps,
+  type RunCachedOptions,
+} from "./execution.js";
+
+export {
+  registerAllRoutes,
+  registerAuthRoutes,
+  registerJobRoutes,
+  registerOrgRoutes,
+  registerPostRoutes,
+  registerProfileRoutes,
+  registerSearchRoutes,
+  registerSocialRoutes,
+  registerSystemRoutes,
+} from "./routes/index.js";
+
+export {
+  MAX_SESSION_TTL_SECONDS,
+  PROFILE_INCLUDES,
+  isRecord,
+  isSecureRequest,
+  optionalString,
+  optionalTtlSeconds,
+  parseIncludeList,
+  requireString,
+} from "./validation.js";
+
+export {
   Router,
   type RouteHandler,
   type RouteLookup,
@@ -21,6 +56,7 @@ export {
 export {
   buildCacheKey,
   buildClearSessionCookie,
+  buildClearSessionCookies,
   buildSessionCookie,
   clientIp,
   computeStrongETag,
@@ -34,6 +70,7 @@ export {
   type Envelope,
   type EnvelopeMeta,
   type JsonEnvelopeOptions,
+  type ReadJsonBodyOptions,
 } from "./response.js";
 
 export {

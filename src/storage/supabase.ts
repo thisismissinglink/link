@@ -1,13 +1,10 @@
 import { LinkError } from "../errors.js";
-import type { PoolSession, SessionStore } from "./types.js";
-import { parseSessionPayload } from "./types.js";
+import type { PoolSession, SessionRowLike, SessionStore } from "./types.js";
+import { parseSessionRows } from "./types.js";
 
 const IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-interface SupabaseSessionRow {
-  session_id?: string | null;
-  payload?: unknown;
-}
+const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_ROWS = 1000;
 
 export interface SupabaseSessionStoreOptions {
   /** Supabase project URL, e.g. `https://<project-ref>.supabase.co`. */
@@ -20,6 +17,10 @@ export interface SupabaseSessionStoreOptions {
   schema?: string;
   /** Optional custom `fetch` implementation. Defaults to `globalThis.fetch`. */
   fetch?: typeof fetch;
+  /** Request timeout in milliseconds. Defaults to `10_000`. */
+  timeoutMs?: number;
+  /** Maximum number of rows requested via the PostgREST `Range` header. Defaults to `1000`. */
+  maxRows?: number;
 }
 
 /**
@@ -30,6 +31,8 @@ export class SupabaseSessionStore implements SessionStore {
   private readonly endpoint: string;
   private readonly headers: Record<string, string>;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly maxRows: number;
 
   constructor(options: SupabaseSessionStoreOptions) {
     const rawUrl = (options.url ?? "").trim().replace(/\/+$/, "");
@@ -53,10 +56,25 @@ export class SupabaseSessionStore implements SessionStore {
       throw new LinkError("session_store_error", "invalid supabase table name", { status: 500 });
     }
 
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new LinkError("session_store_error", "supabase timeoutMs must be a positive number", {
+        status: 500,
+      });
+    }
+
+    const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
+    if (!Number.isInteger(maxRows) || maxRows < 1) {
+      throw new LinkError("session_store_error", "supabase maxRows must be a positive integer", {
+        status: 500,
+      });
+    }
+
     const headers: Record<string, string> = {
       apikey: key,
       Authorization: `Bearer ${key}`,
       Accept: "application/json",
+      Range: `0-${maxRows - 1}`,
     };
 
     if (options.schema !== undefined && options.schema !== "") {
@@ -68,7 +86,9 @@ export class SupabaseSessionStore implements SessionStore {
 
     this.endpoint = `${rawUrl}/rest/v1/${table}?select=session_id,payload&valid=eq.true&order=version_id.asc`;
     this.headers = headers;
-    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.timeoutMs = timeoutMs;
+    this.maxRows = maxRows;
   }
 
   async listActive(): Promise<PoolSession[]> {
@@ -78,8 +98,10 @@ export class SupabaseSessionStore implements SessionStore {
       const response = await fetchFn(this.endpoint, {
         method: "GET",
         headers: this.headers,
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         throw new LinkError(
           "session_store_error",
           `supabase session query failed (HTTP ${response.status})`,
@@ -101,12 +123,6 @@ export class SupabaseSessionStore implements SessionStore {
       });
     }
 
-    const sessions: PoolSession[] = [];
-    for (const row of body as SupabaseSessionRow[]) {
-      if (!row || typeof row !== "object") continue;
-      const session = parseSessionPayload(row.payload, row.session_id ?? undefined);
-      if (session) sessions.push(session);
-    }
-    return sessions;
+    return parseSessionRows(body as SessionRowLike[]);
   }
 }

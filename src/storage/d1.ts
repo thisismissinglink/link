@@ -1,13 +1,8 @@
 import { LinkError } from "../errors.js";
-import type { D1DatabaseLike, PoolSession, SessionStore } from "./types.js";
-import { parseSessionPayload } from "./types.js";
+import type { D1DatabaseLike, PoolSession, SessionRowLike, SessionStore } from "./types.js";
+import { parseSessionRows } from "./types.js";
 
 const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-interface D1SessionRow {
-  session_id?: string | null;
-  payload?: unknown;
-}
 
 export interface D1SessionStoreOptions {
   /** Table name storing session versions. Defaults to `"session_versions"`. */
@@ -33,9 +28,9 @@ export class D1SessionStore implements SessionStore {
   }
 
   async listActive(): Promise<PoolSession[]> {
-    let rows: D1SessionRow[];
+    let rows: SessionRowLike[];
     try {
-      const result = await this.db.prepare(this.query).all<D1SessionRow>();
+      const result = await this.db.prepare(this.query).all<SessionRowLike>();
       rows = result.results ?? [];
     } catch (error) {
       throw new LinkError("session_store_error", "failed to read sessions from d1", {
@@ -44,11 +39,6 @@ export class D1SessionStore implements SessionStore {
       });
     }
 
-    const sessions: PoolSession[] = [];
-    for (const row of rows) {
-      const session = parseSessionPayload(row.payload, row.session_id ?? undefined);
-      if (session) sessions.push(session);
-    }
-    return sessions;
+    return parseSessionRows(rows);
   }
 }

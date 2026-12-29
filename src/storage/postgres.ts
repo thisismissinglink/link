@@ -1,17 +1,14 @@
 import { LinkError } from "../errors.js";
-import type { PoolSession, SessionStore, SqlClient } from "./types.js";
-import { parseSessionPayload } from "./types.js";
+import type { PoolSession, SessionRowLike, SessionStore, SqlClient } from "./types.js";
+import { parseSessionRows } from "./types.js";
 
 const TABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
-
-interface PostgresSessionRow {
-  session_id?: string | null;
-  payload?: unknown;
-}
 
 export interface PostgresSessionStoreOptions {
   /** Table name (optionally schema-qualified). Defaults to `"session_versions"`. */
   table?: string;
+  /** Optional cleanup callback invoked by `close()`, overriding `sql.close()`. */
+  close?: () => Promise<void> | void;
 }
 
 /**
@@ -22,6 +19,7 @@ export interface PostgresSessionStoreOptions {
  */
 export class PostgresSessionStore implements SessionStore {
   private readonly query: string;
+  private readonly onClose?: () => Promise<void> | void;
 
   constructor(
     private readonly sql: SqlClient,
@@ -32,12 +30,13 @@ export class PostgresSessionStore implements SessionStore {
       throw new LinkError("session_store_error", "invalid postgres table name", { status: 500 });
     }
     this.query = `SELECT session_id, payload FROM ${table} WHERE valid = true ORDER BY version_id ASC`;
+    this.onClose = options.close;
   }
 
   async listActive(): Promise<PoolSession[]> {
-    let rows: PostgresSessionRow[];
+    let rows: SessionRowLike[];
     try {
-      const result = await this.sql.query<PostgresSessionRow>(this.query);
+      const result = await this.sql.query<SessionRowLike>(this.query);
       rows = result.rows ?? [];
     } catch (error) {
       throw new LinkError("session_store_error", "failed to read sessions from postgres", {
@@ -46,11 +45,14 @@ export class PostgresSessionStore implements SessionStore {
       });
     }
 
-    const sessions: PoolSession[] = [];
-    for (const row of rows) {
-      const session = parseSessionPayload(row.payload, row.session_id ?? undefined);
-      if (session) sessions.push(session);
+    return parseSessionRows(rows);
+  }
+
+  async close(): Promise<void> {
+    if (this.onClose) {
+      await this.onClose();
+      return;
     }
-    return sessions;
+    await this.sql.close?.();
   }
 }

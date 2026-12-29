@@ -23,6 +23,8 @@ export interface PoolSession {
 export interface SessionStore {
   /** Return all currently valid/active sessions available to the pool. */
   listActive(): Promise<PoolSession[]>;
+  /** Optional cleanup hook (e.g. closing database pools or clients). */
+  close?(): Promise<void> | void;
 }
 
 /** Structural interface matching Cloudflare D1 (zero dependency on @cloudflare/workers-types). */
@@ -47,6 +49,7 @@ export interface SqlResult<T = Record<string, unknown>> {
 
 export interface SqlClient {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<SqlResult<T>>;
+  close?(): Promise<void> | void;
 }
 
 // --- Session Validation & Parsing ---
@@ -68,23 +71,28 @@ export function isValidProxyUrl(value: string): boolean {
 }
 
 export function normalizeJsessionid(value: string): string {
-  return value.trim().replace(/^"+|"+$/g, "");
+  return value.trim().replace(/^"+|"+$/g, "").trim();
 }
 
-export function validateSessions(sessions: PoolSession[]): void {
+function validateSessionsWithLabels(
+  sessions: readonly PoolSession[],
+  getLabel: (index: number) => string = (index) => `session ${index + 1}`,
+): void {
   if (sessions.length === 0) {
     throw new LinkError("empty_sessions", "at least one session is required");
   }
   const seen = new Set<string>();
   sessions.forEach((session, index) => {
-    const label = `session ${index + 1}`;
+    const label = getLabel(index);
     if (!nonEmpty(session.id) || !ID_PATTERN.test(session.id.trim())) {
       throw new LinkError("invalid_session", `${label}: invalid id`);
     }
     if (!nonEmpty(session.li_at)) {
       throw new LinkError("invalid_session", `${label}: missing li_at`);
     }
-    if (!nonEmpty(session.jsessionid)) {
+    const jsessionid =
+      typeof session.jsessionid === "string" ? normalizeJsessionid(session.jsessionid) : "";
+    if (!nonEmpty(jsessionid)) {
       throw new LinkError("invalid_session", `${label}: missing jsessionid`);
     }
     const id = session.id.trim();
@@ -92,10 +100,44 @@ export function validateSessions(sessions: PoolSession[]): void {
       throw new LinkError("invalid_session", `${label}: duplicate id`);
     }
     seen.add(id);
-    if (session.proxy && !isValidProxyUrl(session.proxy)) {
-      throw new LinkError("invalid_session", `${label}: invalid proxy url`);
+    if (session.proxy !== undefined && session.proxy !== null && session.proxy !== "") {
+      if (typeof session.proxy !== "string" || !isValidProxyUrl(session.proxy.trim())) {
+        throw new LinkError("invalid_session", `${label}: invalid proxy url`);
+      }
     }
   });
+}
+
+export function validateSessions(sessions: PoolSession[]): void {
+  validateSessionsWithLabels(sessions);
+}
+
+const OPTIONAL_SESSION_STRING_FIELDS = [
+  "bcookie",
+  "bscookie",
+  "proxy",
+  "user_agent",
+] as const;
+
+function readOptionalSessionString(
+  rec: Record<string, unknown>,
+  field: (typeof OPTIONAL_SESSION_STRING_FIELDS)[number],
+): string | undefined {
+  const value = rec[field];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new LinkError("invalid_session", `invalid ${field}: expected string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return undefined;
+  }
+  if (field === "proxy" && !isValidProxyUrl(trimmed)) {
+    throw new LinkError("invalid_session", "invalid proxy url");
+  }
+  return trimmed;
 }
 
 /**
@@ -116,25 +158,103 @@ export function parseSessionPayload(raw: unknown, fallbackId?: string): PoolSess
   }
   const rec = obj as Record<string, unknown>;
   const id = nonEmpty(rec.id) ? rec.id : fallbackId;
-  if (!nonEmpty(id) || !nonEmpty(rec.li_at) || !nonEmpty(rec.jsessionid)) {
+  const jsessionid =
+    typeof rec.jsessionid === "string" ? normalizeJsessionid(rec.jsessionid) : "";
+  if (!nonEmpty(id) || !nonEmpty(rec.li_at) || !nonEmpty(jsessionid)) {
     return null;
   }
   const session: PoolSession = {
     id: id.trim(),
-    li_at: rec.li_at,
-    jsessionid: rec.jsessionid,
+    li_at: rec.li_at.trim(),
+    jsessionid,
   };
-  if (nonEmpty(rec.bcookie)) session.bcookie = rec.bcookie;
-  if (nonEmpty(rec.bscookie)) session.bscookie = rec.bscookie;
-  if (nonEmpty(rec.proxy)) session.proxy = rec.proxy;
-  if (nonEmpty(rec.user_agent)) session.user_agent = rec.user_agent;
+  for (const field of OPTIONAL_SESSION_STRING_FIELDS) {
+    const value = readOptionalSessionString(rec, field);
+    if (value !== undefined) {
+      session[field] = value;
+    }
+  }
   return session;
+}
+
+export interface SessionRowLike {
+  session_id?: string | null;
+  payload?: unknown;
+}
+
+export interface ParseSessionRowsOptions {
+  onInvalidRow?: (err: unknown, index: number) => void;
+  strict?: boolean;
+}
+
+/**
+ * Parses and validates database session rows (typically ordered `version_id ASC`).
+ * By default (`strict: false`), skips invalid rows cleanly via `onInvalidRow` and keeps
+ * the latest row per `session.id`. When `strict: true`, throws on invalid or duplicate rows.
+ */
+export function parseSessionRows(
+  rows: readonly SessionRowLike[],
+  options: ParseSessionRowsOptions = {},
+): PoolSession[] {
+  const { onInvalidRow, strict = false } = options;
+  const parsed: PoolSession[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    try {
+      if (!row || typeof row !== "object") {
+        throw new LinkError("invalid_session", `row ${i + 1}: invalid row object`);
+      }
+      const session = parseSessionPayload(row.payload, row.session_id ?? undefined);
+      if (!session) {
+        throw new LinkError(
+          "invalid_session",
+          `row ${i + 1}: missing required fields (id, li_at, jsessionid)`,
+        );
+      }
+      validateSessionsWithLabels([session], () => `row ${i + 1}`);
+      parsed.push(session);
+    } catch (error) {
+      if (strict) {
+        if (
+          error instanceof LinkError &&
+          error.code === "invalid_session" &&
+          !error.message.startsWith(`row ${i + 1}:`)
+        ) {
+          throw new LinkError("invalid_session", `row ${i + 1}: ${error.message}`, {
+            cause: error,
+          });
+        }
+        throw error;
+      }
+      onInvalidRow?.(error, i);
+    }
+  }
+
+  if (parsed.length === 0) {
+    return [];
+  }
+
+  if (strict) {
+    validateSessionsWithLabels(parsed);
+    return parsed;
+  }
+
+  const byId = new Map<string, PoolSession>();
+  for (const session of parsed) {
+    byId.delete(session.id);
+    byId.set(session.id, session);
+  }
+  const deduped = Array.from(byId.values());
+  validateSessionsWithLabels(deduped);
+  return deduped;
 }
 
 /** Parses newline-delimited JSON sessions, ignoring blank lines and `#` comments. */
 export function parseJsonlSessions(content: string): PoolSession[] {
   const lines = content.split(/\r?\n/);
   const sessions: PoolSession[] = [];
+  const lineNumbers: number[] = [];
   for (let i = 0; i < lines.length; i++) {
     const trimmed = (lines[i] ?? "").trim();
     if (trimmed === "" || trimmed.startsWith("#")) continue;
@@ -144,7 +264,17 @@ export function parseJsonlSessions(content: string): PoolSession[] {
     } catch {
       throw new LinkError("invalid_session", `line ${i + 1}: invalid json`);
     }
-    const sess = parseSessionPayload(parsed);
+    let sess: PoolSession | null;
+    try {
+      sess = parseSessionPayload(parsed);
+    } catch (error) {
+      if (error instanceof LinkError && error.code === "invalid_session") {
+        throw new LinkError("invalid_session", `line ${i + 1}: ${error.message}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
     if (!sess) {
       throw new LinkError(
         "invalid_session",
@@ -152,9 +282,10 @@ export function parseJsonlSessions(content: string): PoolSession[] {
       );
     }
     sessions.push(sess);
+    lineNumbers.push(i + 1);
   }
   if (sessions.length > 0) {
-    validateSessions(sessions);
+    validateSessionsWithLabels(sessions, (index) => `line ${lineNumbers[index] ?? index + 1}`);
   }
   return sessions;
 }

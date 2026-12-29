@@ -1,7 +1,9 @@
 export type {
   D1DatabaseLike,
   D1PreparedStatementLike,
+  ParseSessionRowsOptions,
   PoolSession,
+  SessionRowLike,
   SessionStore,
   SqlClient,
   SqlResult,
@@ -11,6 +13,7 @@ export {
   normalizeJsessionid,
   parseJsonlSessions,
   parseSessionPayload,
+  parseSessionRows,
   validateSessions,
 } from "./types.js";
 

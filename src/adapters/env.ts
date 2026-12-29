@@ -182,9 +182,7 @@ export function configFromEnv(
 ): LinkAppConfig {
   const { d1: _d1, d1Table: _d1Table, sessionStore: _store, ...appOverrides } = overrides;
 
-  // Validate LINK_TRUST_PROXY early even though LinkAppConfig does not carry trustProxy directly.
-  parseTrustProxy(env);
-
+  const trustProxy = parseTrustProxy(env);
   const sessionSecret = readString(env.LINK_SESSION_SECRET);
   const mediaSecret = readString(env.LINK_MEDIA_SECRET);
   const corsOrigins = readList(env.LINK_CORS_ORIGINS);
@@ -194,6 +192,7 @@ export function configFromEnv(
 
   return {
     sessionStore: resolveSessionStore(env, overrides),
+    ...(trustProxy !== undefined ? { trustProxy } : {}),
     ...(sessionSecret !== undefined ? { sessionSecret } : {}),
     ...(mediaSecret !== undefined ? { mediaSecret } : {}),
     ...(corsOrigins !== undefined ? { corsOrigins } : {}),

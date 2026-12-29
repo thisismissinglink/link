@@ -3,6 +3,10 @@ import type { SiteResponse } from "../contracts.js";
 
 export type JsonRecord = Record<string, unknown>;
 
+export const SEARCH_QUERY_ID = "voyagerSearchDashClusters.52fec77d08aa4598c8a056ca6bce6c11";
+export const JOBS_DECORATION_ID =
+  "com.linkedin.voyager.dash.deco.jobs.search.JobSearchCardsCollection-220";
+
 export const VOYAGER_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   accept: "application/vnd.linkedin.normalized+json+2.1",
   "x-restli-protocol-version": "2.0.0",
@@ -29,9 +33,24 @@ const HTML_ENTITIES: Readonly<Record<string, string>> = {
   lsquo: "'",
   rdquo: '"',
   ldquo: '"',
+  laquo: "\u00ab",
+  raquo: "\u00bb",
   copy: "(c)",
   reg: "(R)",
   trade: "(TM)",
+  deg: "\u00b0",
+  pound: "\u00a3",
+  euro: "\u20ac",
+  yen: "\u00a5",
+  aacute: "\u00e1",
+  eacute: "\u00e9",
+  egrave: "\u00e8",
+  iacute: "\u00ed",
+  oacute: "\u00f3",
+  uacute: "\u00fa",
+  ntilde: "\u00f1",
+  uuml: "\u00fc",
+  ccedil: "\u00e7",
 };
 
 export function hasOwn(obj: unknown, key: string): boolean {
@@ -80,7 +99,14 @@ export function encodeRestliValue(str: string): string {
 }
 
 function codePointToString(code: number): string {
-  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return "";
+  if (
+    !Number.isInteger(code) ||
+    code <= 0 ||
+    code > 0x10ffff ||
+    (code >= 0xd800 && code <= 0xdfff)
+  ) {
+    return "";
+  }
   return String.fromCodePoint(code);
 }
 
@@ -152,16 +178,53 @@ function sanitizeRedirectPath(location: string): string {
   return s;
 }
 
-export function assertStatus(res: SiteResponse): void {
+export interface AssertStatusOptions {
+  allowHtml?: boolean;
+}
+
+function parseRetryAfter(headers: Record<string, string> | undefined): number | undefined {
+  const raw = headerLookup(headers, "retry-after").trim();
+  if (!raw) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Math.ceil(Number(raw));
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+  }
+  const timestamp = Date.parse(raw);
+  if (Number.isNaN(timestamp)) return undefined;
+  const deltaSeconds = Math.ceil((timestamp - Date.now()) / 1000);
+  return deltaSeconds > 0 ? deltaSeconds : undefined;
+}
+
+export function assertStatus(res: SiteResponse, options?: AssertStatusOptions): void {
   if (!res || typeof res.status !== "number") {
     throw new LinkError("contract_violation", "response missing numeric status");
   }
   const { status } = res;
-  if (status === 401 || status === 403) {
-    throw new LinkError("auth_required", `upstream returned HTTP ${status}`);
+  if (status === 401) {
+    throw new LinkError("auth_required", "upstream returned HTTP 401");
+  }
+  if (status === 403) {
+    const lowerBody = typeof res.body === "string" ? res.body.slice(0, 4096).toLowerCase() : "";
+    if (
+      lowerBody.includes("csrf") ||
+      lowerBody.includes("expired") ||
+      lowerBody.includes("unauthorized") ||
+      lowerBody.includes("not logged in")
+    ) {
+      throw new LinkError("auth_required", "upstream returned HTTP 403");
+    }
+    throw new LinkError("forbidden", "upstream returned HTTP 403", {
+      status: 403,
+      retryable: false,
+    });
   }
   if (status === 429 || status === 999) {
-    throw new LinkError("rate_limited", `upstream returned HTTP ${status}`);
+    const retryAfter = parseRetryAfter(res.headers);
+    throw new LinkError(
+      "rate_limited",
+      `upstream returned HTTP ${status}`,
+      retryAfter !== undefined ? { retryAfter } : {},
+    );
   }
   if (status === 404) {
     throw new LinkError("not_found", "upstream returned HTTP 404");
@@ -183,13 +246,28 @@ export function assertStatus(res: SiteResponse): void {
       `unexpected redirect HTTP ${status}${suffix}`,
     );
   }
+  if (status >= 500) {
+    const retryAfter = status === 503 ? parseRetryAfter(res.headers) : undefined;
+    throw new LinkError("upstream_error", `upstream returned HTTP ${status}`, {
+      status: 502,
+      retryable: true,
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    });
+  }
   if (status < 200 || status >= 300) {
     throw new LinkError("contract_violation", `upstream returned HTTP ${status}`);
   }
-  if (typeof res.body === "string") {
-    const lowerBody = res.body.slice(0, 2048).toLowerCase();
-    if (lowerBody.includes("<!doctype html") || lowerBody.includes("<html")) {
-      if (lowerBody.includes("/authwall") || lowerBody.includes("session_password")) {
+  if (!options?.allowHtml && typeof res.body === "string") {
+    const contentType = headerLookup(res.headers, "content-type").toLowerCase();
+    const trimmedStart = res.body.slice(0, 64).trimStart();
+    if (contentType.includes("text/html") || trimmedStart.startsWith("<")) {
+      const lowerBody = res.body.slice(0, 8192).toLowerCase();
+      if (
+        lowerBody.includes("/authwall") ||
+        lowerBody.includes("/uas/login") ||
+        lowerBody.includes("session_redirect") ||
+        lowerBody.includes("checkpoint/challenge")
+      ) {
         throw new LinkError("auth_required", "authentication wall returned");
       }
     }
@@ -214,7 +292,7 @@ export function parseJSON(body: string): JsonRecord {
 }
 
 export function indexIncluded(payload: unknown): Record<string, JsonRecord> {
-  const byUrn: Record<string, JsonRecord> = {};
+  const byUrn = Object.create(null) as Record<string, JsonRecord>;
   const obj = asRecord(payload);
   const inc = obj?.included;
   if (!Array.isArray(inc)) return byUrn;
@@ -224,10 +302,10 @@ export function indexIncluded(payload: unknown): Record<string, JsonRecord> {
     if (typeof item.entityUrn === "string" && item.entityUrn !== "") {
       byUrn[item.entityUrn] = item;
     }
-    if (typeof item.urn === "string" && item.urn !== "" && !byUrn[item.urn]) {
+    if (typeof item.urn === "string" && item.urn !== "" && !hasOwn(byUrn, item.urn)) {
       byUrn[item.urn] = item;
     }
-    if (typeof item.$id === "string" && item.$id !== "" && !byUrn[item.$id]) {
+    if (typeof item.$id === "string" && item.$id !== "" && !hasOwn(byUrn, item.$id)) {
       byUrn[item.$id] = item;
     }
   }
@@ -306,10 +384,18 @@ export function textOf(val: unknown): string {
 export function urnID(urn: unknown): string {
   if (typeof urn !== "string" || urn === "") return "";
   const idx = urn.lastIndexOf(":");
-  if (idx !== -1 && idx + 1 < urn.length) {
-    return urn.slice(idx + 1);
+  if (idx === -1 || idx + 1 >= urn.length) {
+    return urn.replace(/[()]+/g, "");
   }
-  return urn;
+  let tail = urn.slice(idx + 1);
+  if (tail.startsWith("(") && tail.endsWith(")")) {
+    const inner = tail.slice(1, -1);
+    const firstComma = inner.indexOf(",");
+    tail = firstComma !== -1 ? inner.slice(0, firstComma) : inner;
+  } else if (tail.includes(",")) {
+    tail = tail.slice(0, tail.indexOf(","));
+  }
+  return tail.replace(/\)+$/, "");
 }
 
 export function imageURL(img: unknown): string {
@@ -325,9 +411,19 @@ export function imageURL(img: unknown): string {
   const rootUrl = vec.rootUrl;
   const artifacts = vec.artifacts;
   if (typeof rootUrl === "string" && Array.isArray(artifacts) && artifacts.length > 0) {
-    const best = asRecord(artifacts[artifacts.length - 1]);
-    if (best && typeof best.fileIdentifyingUrlPathSegment === "string") {
-      return rootUrl + best.fileIdentifyingUrlPathSegment;
+    let bestSegment = "";
+    let bestWidth = -1;
+    for (const rawArt of artifacts) {
+      const art = asRecord(rawArt);
+      if (!art || typeof art.fileIdentifyingUrlPathSegment !== "string") continue;
+      const width = typeof art.width === "number" && Number.isFinite(art.width) ? art.width : 0;
+      if (bestSegment === "" || width >= bestWidth) {
+        bestWidth = width;
+        bestSegment = art.fileIdentifyingUrlPathSegment;
+      }
+    }
+    if (bestSegment !== "") {
+      return rootUrl + bestSegment;
     }
   }
   if (typeof obj.url === "string") return obj.url;
@@ -350,10 +446,12 @@ export interface MiniProfileSummary {
 export function miniProfileSummary(
   mp: unknown,
   byUrn: Record<string, JsonRecord>,
+  baseUrl = "https://www.linkedin.com",
 ): MiniProfileSummary | null {
   const obj = asRecord(resolveRef(mp, byUrn));
   if (!obj) return null;
 
+  const origin = baseUrl.replace(/\/+$/, "");
   const firstName = textOf(obj.firstName);
   const lastName = textOf(obj.lastName);
   const fullName =
@@ -370,7 +468,7 @@ export function miniProfileSummary(
     last_name: lastName,
     full_name: fullName,
     headline: textOf(obj.occupation) || textOf(obj.headline),
-    profile_url: slug ? `https://www.linkedin.com/in/${slug}` : "",
+    profile_url: slug ? `${origin}/in/${slug}` : "",
     avatar_url: imageURL(obj.picture ?? obj.profilePicture),
   };
 }
@@ -519,11 +617,38 @@ export function extractActivityURN(params: Record<string, unknown>, key: string)
   if (/^[1-9][0-9]{0,29}$/.test(raw)) {
     return `urn:li:activity:${raw}`;
   }
-  const m = /(?:activity|ugcPost|share)[:\-]([0-9]{5,30})/.exec(raw);
-  if (m && m[1]) {
-    return `urn:li:activity:${m[1]}`;
+  const m = /(activity|ugcPost|share)[:\-]([0-9]{5,30})/.exec(raw);
+  if (m && m[1] && m[2]) {
+    return `urn:li:${m[1]}:${m[2]}`;
   }
   throw new LinkError("invalid_params", `${key} must be a numeric activity ID or post URN`);
+}
+
+export interface SocialCounts {
+  likes_count: number;
+  comments_count: number;
+  reposts_count: number;
+}
+
+/**
+ * Extracts likes, comments, and repost counts from a Voyager `socialDetail` object,
+ * resolving `*totalSocialActivityCounts` / `totalSocialActivityCounts` via `byUrn`.
+ */
+export function resolveSocialCounts(
+  socialDetail: JsonRecord | null | undefined,
+  byUrn: Record<string, JsonRecord>,
+): SocialCounts {
+  if (!socialDetail) {
+    return { likes_count: 0, comments_count: 0, reposts_count: 0 };
+  }
+  const countsRef =
+    socialDetail.totalSocialActivityCounts ?? socialDetail["*totalSocialActivityCounts"];
+  const counts = countsRef ? asRecord(resolveRef(countsRef, byUrn)) : null;
+  return {
+    likes_count: numProp(counts, "numLikes") ?? numProp(socialDetail, "numLikes") ?? 0,
+    comments_count: numProp(counts, "numComments") ?? numProp(socialDetail, "numComments") ?? 0,
+    reposts_count: numProp(counts, "numShares") ?? numProp(socialDetail, "numShares") ?? 0,
+  };
 }
 
 export interface NormalizedPost {
@@ -545,10 +670,12 @@ export interface NormalizedPost {
 export function normalizePost(
   raw: unknown,
   byUrn: Record<string, JsonRecord>,
+  baseUrl = "https://www.linkedin.com",
 ): NormalizedPost | null {
   const update = asRecord(resolveRef(raw, byUrn));
   if (!update) return null;
 
+  const origin = baseUrl.replace(/\/+$/, "");
   const metadata = asRecord(update.metadata);
   const urn =
     strProp(update, "urn") ||
@@ -568,7 +695,7 @@ export function normalizePost(
       authorUrl = navCtx.actionTarget;
     }
     if (!authorName && (actor["*miniProfile"] || actor.miniProfile)) {
-      const mp = miniProfileSummary(actor["*miniProfile"] ?? actor.miniProfile, byUrn);
+      const mp = miniProfileSummary(actor["*miniProfile"] ?? actor.miniProfile, byUrn, origin);
       if (mp) {
         authorName = mp.full_name;
         authorHeadline = mp.headline;
@@ -587,17 +714,11 @@ export function normalizePost(
   const socialDetail = update["*socialDetail"]
     ? asRecord(resolveRef(update["*socialDetail"], byUrn))
     : asRecord(update.socialDetail);
-  let counts =
-    socialDetail && socialDetail.totalSocialActivityCounts
-      ? asRecord(resolveRef(socialDetail.totalSocialActivityCounts, byUrn))
-      : null;
-  if (!counts && socialDetail && socialDetail["*totalSocialActivityCounts"]) {
-    counts = asRecord(resolveRef(socialDetail["*totalSocialActivityCounts"], byUrn));
-  }
+  const socialCounts = resolveSocialCounts(socialDetail, byUrn);
 
-  const likesCount = numProp(counts, "numLikes") ?? numProp(update, "numLikes") ?? 0;
-  const commentsCount = numProp(counts, "numComments") ?? numProp(update, "numComments") ?? 0;
-  const repostsCount = numProp(counts, "numShares") ?? numProp(update, "numShares") ?? 0;
+  const likesCount = socialCounts.likes_count || numProp(update, "numLikes") || 0;
+  const commentsCount = socialCounts.comments_count || numProp(update, "numComments") || 0;
+  const repostsCount = socialCounts.reposts_count || numProp(update, "numShares") || 0;
 
   let createdAt: string | number | null = null;
   const subDesc = asRecord(actor?.subDescription);
@@ -620,7 +741,7 @@ export function normalizePost(
     likes_count: likesCount,
     comments_count: commentsCount,
     reposts_count: repostsCount,
-    url: urn ? `https://www.linkedin.com/feed/update/${urn}/` : "",
+    url: urn ? `${origin}/feed/update/${urn}/` : "",
   };
 }
 
@@ -637,13 +758,82 @@ export interface NormalizedJobCard {
   updated_at?: number | null;
 }
 
+function workplaceLabelFromEntry(entry: unknown, byUrn: Record<string, JsonRecord>): string {
+  const resolved = asRecord(resolveRef(entry, byUrn));
+  if (!resolved) return "";
+  return (
+    textOf(resolved.localizedName) ||
+    textOf(resolved.name) ||
+    textOf(resolved.label) ||
+    textOf(resolved.text) ||
+    textOf(resolved.value)
+  );
+}
+
+function extractWorkplaceType(jobPosting: JsonRecord, byUrn: Record<string, JsonRecord>): string {
+  const candidates = [
+    jobPosting.workplaceTypesResolutionResults,
+    jobPosting["*workplaceTypes"],
+    jobPosting.workplaceTypes,
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    if (Array.isArray(raw)) {
+      const labels: string[] = [];
+      for (const item of raw) {
+        const label = workplaceLabelFromEntry(item, byUrn);
+        if (label) labels.push(label);
+      }
+      if (labels.length > 0) return labels.join(", ");
+      continue;
+    }
+    const obj = asRecord(resolveRef(raw, byUrn));
+    if (!obj) continue;
+    const direct = workplaceLabelFromEntry(obj, byUrn);
+    if (direct) return direct;
+
+    const list = Array.isArray(obj.elements)
+      ? obj.elements
+      : Array.isArray(obj["*elements"])
+        ? obj["*elements"]
+        : null;
+    const entries =
+      list ??
+      Object.entries(obj)
+        .filter(([k]) => !k.startsWith("$"))
+        .map(([, v]) => v);
+    const labels: string[] = [];
+    for (const item of entries) {
+      const label = workplaceLabelFromEntry(item, byUrn);
+      if (label) labels.push(label);
+    }
+    if (labels.length > 0) return labels.join(", ");
+  }
+  return "";
+}
+
+/**
+ * Unwraps a Voyager `jobCardUnion` element into its resolved job posting card record.
+ */
+export function unwrapJobCardUnion(
+  item: JsonRecord,
+  byUrn: Record<string, JsonRecord>,
+): JsonRecord | undefined {
+  const union = asRecord(resolveRef(item.jobCardUnion, byUrn));
+  const cardRef = union?.["*jobPostingCard"] ?? union?.jobPostingCard;
+  const resolved = asRecord(cardRef ? resolveRef(cardRef, byUrn) : item);
+  return resolved ?? undefined;
+}
+
 export function normalizeJobCard(
   raw: unknown,
   byUrn: Record<string, JsonRecord>,
+  baseUrl = "https://www.linkedin.com",
 ): NormalizedJobCard | null {
   const card = asRecord(resolveRef(raw, byUrn));
   if (!card) return null;
 
+  const origin = baseUrl.replace(/\/+$/, "");
   const jobPosting =
     (card["*jobPosting"] ? asRecord(resolveRef(card["*jobPosting"], byUrn)) : null) ??
     asRecord(card.jobPosting) ??
@@ -667,7 +857,7 @@ export function normalizeJobCard(
   const location =
     textOf(card.secondaryDescription) || textOf(jobPosting.formattedLocation) || "";
   const workplace =
-    textOf(card.tertiaryDescription) || textOf(jobPosting.workplaceTypesResolutionResults) || "";
+    textOf(card.tertiaryDescription) || extractWorkplaceType(jobPosting, byUrn) || "";
   const listedAt = numProp(jobPosting, "listedAt") ?? numProp(card, "listedAt");
 
   return {
@@ -678,6 +868,61 @@ export function normalizeJobCard(
     location,
     workplace,
     listed_at: listedAt,
-    url: id ? `https://www.linkedin.com/jobs/view/${id}/` : "",
+    url: id ? `${origin}/jobs/view/${id}/` : "",
   };
+}
+
+export interface GraphqlPassthroughResult {
+  data: unknown;
+  included_count: number;
+}
+
+/**
+ * Shared parser for Voyager GraphQL passthrough operations.
+ */
+export function parseGraphqlPassthrough(
+  res: SiteResponse,
+  key?: string,
+): GraphqlPassthroughResult {
+  assertStatus(res);
+  const payload = parseJSON(res.body);
+  let data: unknown = payload.data ?? payload;
+  if (key) {
+    const outer = asRecord(data);
+    if (outer && hasOwn(outer, key)) {
+      data = outer[key];
+    } else {
+      const inner = asRecord(outer?.data);
+      if (inner && hasOwn(inner, key)) {
+        data = inner[key];
+      }
+    }
+  }
+  return {
+    data,
+    included_count: Array.isArray(payload.included) ? payload.included.length : 0,
+  };
+}
+
+/**
+ * Validates that an external href uses `https://` (or resolves a single-leading-slash
+ * relative path against `baseUrl`), rejecting `javascript:`, `data:`, and `http:` schemes.
+ */
+export function sanitizeExternalUrl(
+  href: string | undefined,
+  baseUrl = "https://www.linkedin.com",
+): string {
+  if (typeof href !== "string") return "";
+  const trimmed = href.trim();
+  if (trimmed === "") return "";
+  try {
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+      const resolved = new URL(trimmed, baseUrl);
+      return resolved.protocol === "https:" ? resolved.toString() : "";
+    }
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.toString() : "";
+  } catch {
+    return "";
+  }
 }

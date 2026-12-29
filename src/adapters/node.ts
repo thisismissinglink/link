@@ -1,8 +1,10 @@
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import { Readable } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { type LinkApp, createLinkApp } from "../api/app.js";
+import { LinkError } from "../errors.js";
 import { JsonlSessionStore } from "../storage/jsonl.js";
 import { type ConfigFromEnvOverrides, type LinkEnv, configFromEnv } from "./env.js";
 
@@ -12,11 +14,25 @@ export interface NodeEnv extends LinkEnv {
   LINK_SESSIONS_FILE?: string;
 }
 
+export interface OriginRef {
+  current: string;
+}
+
 export interface CreateNodeServerOptions {
   /** Fallback origin used if the incoming request lacks a `Host` header. */
   baseUrl?: string;
+  /** Mutable fallback origin ref updated once ephemeral `:0` ports resolve. */
+  originRef?: OriginRef;
   /** Override protocol used when constructing the Web `Request` URL. */
   protocol?: "http" | "https";
+  /** Request timeout applied to `http.Server.requestTimeout` (default: `30_000` ms). */
+  requestTimeoutMs?: number;
+  /** Headers timeout applied to `http.Server.headersTimeout` (default: `15_000` ms). */
+  headersTimeoutMs?: number;
+  /** Keep-alive timeout applied to `http.Server.keepAliveTimeout` (default: `5_000` ms). */
+  keepAliveTimeoutMs?: number;
+  /** Graceful shutdown deadline before forcefully closing active connections (default: `10_000` ms). */
+  shutdownTimeoutMs?: number;
 }
 
 export interface StartNodeServerResult {
@@ -28,6 +44,16 @@ export interface StartNodeServerResult {
 }
 
 const DEFAULT_LISTEN = "127.0.0.1:8765";
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_HEADERS_TIMEOUT_MS = 15_000;
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "upgrade",
+]);
 
 function isTruthy(value: string | undefined): boolean {
   if (!value) return false;
@@ -35,14 +61,39 @@ function isTruthy(value: string | undefined): boolean {
   return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
+function isValidIpv4Loopback(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const octet = Number.parseInt(part, 10);
+    if (octet < 0 || octet > 255) return false;
+  }
+  return true;
+}
+
 function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return (
-    normalized === "localhost" ||
-    normalized === "::1" ||
-    normalized === "127.0.0.1" ||
-    /^127(?:\.\d{1,3}){3}$/.test(normalized)
-  );
+  if (normalized === "localhost") return true;
+  if (isValidIpv4Loopback(normalized)) return true;
+  if (normalized === "::1" || /^(?:0{1,4}:){7}0{0,3}1$/.test(normalized)) {
+    return true;
+  }
+
+  const mappedPrefix = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(.+)$/.exec(normalized);
+  if (mappedPrefix?.[1]) {
+    const rest = mappedPrefix[1];
+    if (rest.includes(".")) {
+      return isValidIpv4Loopback(rest);
+    }
+    const hexGroups = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+    if (hexGroups?.[1] && hexGroups[2]) {
+      const hi = Number.parseInt(hexGroups[1], 16);
+      return (hi >> 8) === 0x7f;
+    }
+  }
+
+  return false;
 }
 
 function formatHost(host: string): string {
@@ -60,15 +111,24 @@ export function parseListenAddress(raw?: string): { host: string; port: number }
     if (closeIdx === -1 || value[closeIdx + 1] !== ":") {
       throw new Error(`Invalid LINK_LISTEN address: "${value}"`);
     }
-    host = value.slice(1, closeIdx);
-    portStr = value.slice(closeIdx + 2);
-  } else {
-    const colonIdx = value.lastIndexOf(":");
-    if (colonIdx === -1) {
+    host = value.slice(1, closeIdx).trim();
+    if (!host || /[\s[\]]/.test(host)) {
       throw new Error(`Invalid LINK_LISTEN address: "${value}"`);
     }
-    host = value.slice(0, colonIdx).trim() || "127.0.0.1";
-    portStr = value.slice(colonIdx + 1).trim();
+    portStr = value.slice(closeIdx + 2).trim();
+  } else {
+    const firstColon = value.indexOf(":");
+    const lastColon = value.lastIndexOf(":");
+    if (firstColon === -1) {
+      throw new Error(`Invalid LINK_LISTEN address: "${value}"`);
+    }
+    if (firstColon !== lastColon) {
+      throw new Error(
+        `Invalid LINK_LISTEN address "${value}": IPv6 addresses must be bracketed (e.g. "[::1]:8765")`,
+      );
+    }
+    host = value.slice(0, lastColon).trim() || "127.0.0.1";
+    portStr = value.slice(lastColon + 1).trim();
   }
 
   if (!/^\d+$/.test(portStr)) {
@@ -80,6 +140,41 @@ export function parseListenAddress(raw?: string): { host: string; port: number }
   }
 
   return { host, port };
+}
+
+function isValidPortStr(portStr: string): boolean {
+  if (!/^\d{1,5}$/.test(portStr)) return false;
+  const port = Number.parseInt(portStr, 10);
+  return port >= 1 && port <= 65535;
+}
+
+function parseSafeHostHeader(rawHost: string | undefined): string | null {
+  if (!rawHost) return null;
+  const host = rawHost.trim();
+  if (!host) return null;
+  if (/[\s\x00-\x1f\x7f@/\\?#]/.test(host)) return null;
+
+  if (host.startsWith("[")) {
+    const closeIdx = host.indexOf("]");
+    if (closeIdx <= 1) return null;
+    const ipv6 = host.slice(1, closeIdx);
+    if (!/^[0-9a-fA-F:.]+$/.test(ipv6)) return null;
+    const rest = host.slice(closeIdx + 1);
+    if (rest === "") return host;
+    if (!rest.startsWith(":")) return null;
+    return isValidPortStr(rest.slice(1)) ? host : null;
+  }
+
+  const colonIdx = host.indexOf(":");
+  if (colonIdx !== -1) {
+    if (host.indexOf(":", colonIdx + 1) !== -1) return null;
+    const hostname = host.slice(0, colonIdx);
+    const portStr = host.slice(colonIdx + 1);
+    if (!hostname || !isValidPortStr(portStr)) return null;
+    return /^[A-Za-z0-9.-]+$/.test(hostname) ? host : null;
+  }
+
+  return /^[A-Za-z0-9.-]+$/.test(host) ? host : null;
 }
 
 function toWebHeaders(raw: IncomingMessage["headers"]): Headers {
@@ -100,14 +195,28 @@ function toWebHeaders(raw: IncomingMessage["headers"]): Headers {
 function toWebRequest(
   req: IncomingMessage,
   options: CreateNodeServerOptions,
+  originRef: OriginRef,
   signal: AbortSignal,
 ): Request {
-  const fallbackOrigin = options.baseUrl ?? "http://127.0.0.1";
+  const fallbackOrigin = originRef.current;
   const encrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
   const protocol = options.protocol ?? (encrypted ? "https" : "http");
-  const hostHeader = req.headers.host;
-  const origin = hostHeader ? `${protocol}://${hostHeader}` : fallbackOrigin;
-  const url = new URL(req.url ?? "/", origin);
+  const safeHost = parseSafeHostHeader(req.headers.host);
+  const origin = safeHost ? `${protocol}://${safeHost}` : fallbackOrigin;
+
+  let target = req.url ?? "/";
+  if (/^https?:\/\//i.test(target)) {
+    const parsed = new URL(target);
+    target = `${parsed.pathname}${parsed.search}`;
+  } else if (target.startsWith("//") || target.startsWith("\\\\")) {
+    throw new Error("protocol-relative request URL is not allowed");
+  }
+
+  const base = new URL(origin);
+  const url = new URL(target, base);
+  if (url.origin !== base.origin) {
+    throw new Error("request URL origin mismatch");
+  }
 
   const method = (req.method ?? "GET").toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
@@ -127,11 +236,15 @@ function toWebRequest(
 function writeResponseHeaders(res: ServerResponse, response: Response): void {
   res.statusCode = response.status;
   if (response.statusText) {
-    res.statusMessage = response.statusText;
+    const safeStatusText = response.statusText.replace(/[\r\n]+/g, "");
+    if (safeStatusText) {
+      res.statusMessage = safeStatusText;
+    }
   }
 
   response.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
+    const lower = key.toLowerCase();
+    if (lower === "set-cookie" || HOP_BY_HOP_HEADERS.has(lower)) return;
     res.setHeader(key, value);
   });
 
@@ -153,10 +266,12 @@ function waitForDrain(res: ServerResponse): Promise<void> {
     const onDone = () => {
       res.off("drain", onDone);
       res.off("close", onDone);
+      res.off("error", onDone);
       resolve();
     };
     res.once("drain", onDone);
     res.once("close", onDone);
+    res.once("error", onDone);
   });
 }
 
@@ -166,6 +281,7 @@ async function writeResponseBody(
   response: Response,
 ): Promise<void> {
   if (!response.body || (req.method ?? "GET").toUpperCase() === "HEAD") {
+    await response.body?.cancel().catch(() => {});
     res.end();
     return;
   }
@@ -174,7 +290,7 @@ async function writeResponseBody(
   try {
     while (true) {
       if (res.destroyed) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
         return;
       }
       const { done, value } = await reader.read();
@@ -194,20 +310,32 @@ async function writeResponseBody(
  * `IncomingMessage`/`ServerResponse` and Web `Request`/`Response`.
  */
 export function createNodeServer(app: LinkApp, options: CreateNodeServerOptions = {}): Server {
-  return createServer((req, res) => {
+  const originRef: OriginRef = options.originRef ?? {
+    current: options.baseUrl ?? "http://127.0.0.1",
+  };
+
+  const server = createServer((req, res) => {
     void (async () => {
       const controller = new AbortController();
+      const onReqError = () => {
+        controller.abort();
+      };
+      const onResError = () => {
+        controller.abort();
+      };
       const onClose = () => {
         if (!res.writableEnded) {
           controller.abort();
         }
       };
+      req.on("error", onReqError);
+      res.on("error", onResError);
       res.on("close", onClose);
 
+      let request: Request | undefined;
       try {
-        let request: Request;
         try {
-          request = toWebRequest(req, options, controller.signal);
+          request = toWebRequest(req, options, originRef, controller.signal);
         } catch {
           res.statusCode = 400;
           res.setHeader("content-type", "application/problem+json; charset=utf-8");
@@ -246,10 +374,36 @@ export function createNodeServer(app: LinkApp, options: CreateNodeServerOptions 
           res.destroy();
         }
       } finally {
+        if (request?.body && !request.body.locked) {
+          await request.body.cancel().catch(() => {});
+        }
+        if (!req.complete && !req.destroyed) {
+          req.resume();
+        }
+        req.off("error", onReqError);
+        res.off("error", onResError);
         res.off("close", onClose);
       }
     })();
   });
+
+  server.requestTimeout = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  server.headersTimeout = options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS;
+  server.keepAliveTimeout = options.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+
+  if (!options.originRef && !options.baseUrl) {
+    server.once("listening", () => {
+      const addr = server.address();
+      if (addr && typeof addr === "object") {
+        const host = addr.address === "::" || addr.address === "0.0.0.0"
+          ? "127.0.0.1"
+          : formatHost(addr.address);
+        originRef.current = `${options.protocol ?? "http"}://${host}:${addr.port}`;
+      }
+    });
+  }
+
+  return server;
 }
 
 /**
@@ -260,6 +414,7 @@ export function createNodeServer(app: LinkApp, options: CreateNodeServerOptions 
 export async function startNodeServer(
   env: NodeEnv = process.env,
   overrides: ConfigFromEnvOverrides = {},
+  options: CreateNodeServerOptions = {},
 ): Promise<StartNodeServerResult> {
   const { host, port } = parseListenAddress(env.LINK_LISTEN);
   if (!isLoopbackHost(host) && !isTruthy(env.LINK_ALLOW_NON_LOOPBACK)) {
@@ -273,14 +428,29 @@ export async function startNodeServer(
     !overrides.sessionStore && !overrides.d1 && sessionsFile
       ? {
           ...overrides,
-          sessionStore: new JsonlSessionStore(() => readFile(sessionsFile, "utf8")),
+          sessionStore: new JsonlSessionStore(async () => {
+            try {
+              return await readFile(sessionsFile, "utf8");
+            } catch (err) {
+              throw new LinkError("session_store_error", "failed to read sessions file", {
+                cause: err,
+              });
+            }
+          }),
         }
       : overrides;
 
-  const app = createLinkApp(configFromEnv(env, resolvedOverrides));
+  const config = configFromEnv(env, resolvedOverrides);
+  const app = createLinkApp(config);
+  const protocol = options.protocol ?? "http";
+  const originRef: OriginRef = {
+    current: options.baseUrl ?? `${protocol}://${formatHost(host)}:${port}`,
+  };
   const server = createNodeServer(app, {
-    protocol: "http",
-    baseUrl: `http://${formatHost(host)}:${port}`,
+    ...options,
+    protocol,
+    baseUrl: originRef.current,
+    originRef,
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -299,33 +469,72 @@ export async function startNodeServer(
 
   const address = server.address();
   const actualPort = address && typeof address === "object" ? address.port : port;
+  if (!options.baseUrl) {
+    originRef.current = `${protocol}://${formatHost(host)}:${actualPort}`;
+  }
 
-  const close = () =>
-    new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  let closePromise: Promise<void> | undefined;
+
+  const close = () => {
+    if (closePromise) return closePromise;
+    closePromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        server.closeAllConnections();
+      }, shutdownTimeoutMs);
+      timer.unref();
+
+      server.close((err) => {
+        clearTimeout(timer);
+        const closable = config.sessionStore as { close?: () => Promise<void> | void } | undefined;
+        Promise.resolve()
+          .then(() => closable?.close?.())
+          .then(
+            () => (err ? reject(err) : resolve()),
+            (closeErr) => reject(err ?? closeErr),
+          );
+      });
+
+      server.closeIdleConnections();
     });
+    return closePromise;
+  };
 
   return { server, app, host, port: actualPort, close };
 }
 
-const isMainModule =
-  typeof process !== "undefined" &&
-  Array.isArray(process.argv) &&
-  typeof process.argv[1] === "string" &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+function checkIsMainModule(): boolean {
+  if (typeof process === "undefined" || !Array.isArray(process.argv)) return false;
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || entry.length === 0) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    try {
+      return import.meta.url === pathToFileURL(entry).href;
+    } catch {
+      return false;
+    }
+  }
+}
 
-if (isMainModule) {
+if (checkIsMainModule()) {
   startNodeServer()
     .then((handle) => {
       process.stdout.write(`link listening on http://${formatHost(handle.host)}:${handle.port}\n`);
-      const shutdown = () => {
+      let shuttingDown = false;
+      const handleSignal = (signal: NodeJS.Signals) => {
+        if (shuttingDown) {
+          process.exit(signal === "SIGINT" ? 130 : 143);
+        }
+        shuttingDown = true;
         void handle.close().then(
           () => process.exit(0),
           () => process.exit(1),
         );
       };
-      process.once("SIGINT", shutdown);
-      process.once("SIGTERM", shutdown);
+      process.on("SIGINT", handleSignal);
+      process.on("SIGTERM", handleSignal);
     })
     .catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);

@@ -1,4 +1,6 @@
 import { type LinkApp, createLinkApp } from "../api/app.js";
+import { problemResponse } from "../api/response.js";
+import { toLinkError } from "../errors.js";
 import type { D1DatabaseLike } from "../storage/types.js";
 import {
   type ConfigFromEnvOverrides,
@@ -24,7 +26,7 @@ export function createCloudflareHandler(
   overrides: ConfigFromEnvOverrides = {},
 ): CloudflareHandler {
   let cached:
-    | { env: CloudflareEnv; db: D1DatabaseLike | undefined; sig: string; app: LinkApp }
+    | { db: D1DatabaseLike | undefined; sig: string; app: LinkApp }
     | undefined;
 
   return {
@@ -32,17 +34,21 @@ export function createCloudflareHandler(
       const db = env.DB;
       const sig = envSignature(env);
 
-      if (!cached || (cached.env !== env && (cached.db !== db || cached.sig !== sig))) {
-        const config = configFromEnv(env, {
-          ...(db ? { d1: db } : {}),
-          ...overrides,
-        });
-        cached = {
-          env,
-          db,
-          sig,
-          app: createLinkApp(config),
-        };
+      if (!cached || cached.db !== db || cached.sig !== sig) {
+        try {
+          const config = configFromEnv(env, {
+            ...(db ? { d1: db } : {}),
+            ...overrides,
+          });
+          cached = {
+            db,
+            sig,
+            app: createLinkApp(config),
+          };
+        } catch (err) {
+          cached = undefined;
+          return problemResponse(toLinkError(err));
+        }
       }
 
       return cached.app.fetch(request);

@@ -1,6 +1,9 @@
 export {
   configFromEnv,
+  envSignature,
+  parseTrustProxy,
   type ConfigFromEnvOverrides,
+  type EnvGetter,
   type LinkEnv,
 } from "./env.js";
 
@@ -12,5 +15,6 @@ export {
 
 export {
   createSupabaseEdgeHandler,
+  type SupabaseEnvGetter,
   type SupabaseEnvSource,
 } from "./supabase.js";

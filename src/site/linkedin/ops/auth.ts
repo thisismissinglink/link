@@ -79,6 +79,24 @@ function extractMe(res: SiteResponse) {
   };
 }
 
+export const validateSessionOp: SiteOperation = {
+  name: "auth.validate",
+  auth: "user",
+  description: "Validate that the supplied LinkedIn session credentials are active.",
+  buildRequest: buildAuthRequest,
+  parseResponse: (res) => {
+    const me = extractMe(res);
+    return {
+      valid: true,
+      authenticated: true,
+      member_id: me.member_id,
+      fsd_profile_urn: me.fsd_profile_urn,
+      public_identifier: me.public_identifier,
+      full_name: me.full_name,
+    };
+  },
+};
+
 export const authOperations: SiteOperation[] = [
   {
     name: "auth.me",
@@ -87,21 +105,5 @@ export const authOperations: SiteOperation[] = [
     buildRequest: buildAuthRequest,
     parseResponse: (res) => extractMe(res),
   },
-  {
-    name: "auth.validate",
-    auth: "user",
-    description: "Validate that the supplied LinkedIn session credentials are active.",
-    buildRequest: buildAuthRequest,
-    parseResponse: (res) => {
-      const me = extractMe(res);
-      return {
-        valid: true,
-        authenticated: true,
-        member_id: me.member_id,
-        fsd_profile_urn: me.fsd_profile_urn,
-        public_identifier: me.public_identifier,
-        full_name: me.full_name,
-      };
-    },
-  },
+  validateSessionOp,
 ];

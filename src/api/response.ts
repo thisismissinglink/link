@@ -21,11 +21,17 @@ export interface JsonEnvelopeOptions {
   headers?: HeadersInit;
 }
 
+export interface ReadJsonBodyOptions {
+  maxBytes?: number;
+  requireJsonContentType?: boolean;
+}
+
 const SESSION_COOKIE_NAME = "link_session";
 const FALLBACK_COOKIE_NAME = "wayfarer_session";
 const DEFAULT_MAX_BODY_BYTES = 1 << 20;
 const INTEGER_QUERY_PARAMS = new Set(["limit", "page", "count", "start", "offset"]);
 const INTEGER_RE = /^-?\d+$/;
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function formatTimestamp(value?: string | number): string {
   if (typeof value === "string") return value;
@@ -67,6 +73,9 @@ export function problemResponse(
   const headers = new Headers(extraHeaders);
   headers.set("Content-Type", "application/problem+json; charset=utf-8");
   headers.set("Cache-Control", "no-store");
+  if (problem.status === 401 && !headers.has("WWW-Authenticate")) {
+    headers.set("WWW-Authenticate", "Bearer");
+  }
   if (problem.retry_after && problem.retry_after > 0) {
     headers.set("Retry-After", String(Math.ceil(problem.retry_after)));
   }
@@ -140,9 +149,9 @@ export function buildSessionCookie(token: string, maxAgeSec: number, secure: boo
   return parts.join("; ");
 }
 
-export function buildClearSessionCookie(secure: boolean): string {
+function formatClearSessionCookie(name: string, secure: boolean): string {
   const parts = [
-    `${SESSION_COOKIE_NAME}=`,
+    `${name}=`,
     "HttpOnly",
     "SameSite=Lax",
     "Path=/",
@@ -152,11 +161,43 @@ export function buildClearSessionCookie(secure: boolean): string {
   return parts.join("; ");
 }
 
+export function buildClearSessionCookie(secure: boolean): string {
+  return formatClearSessionCookie(SESSION_COOKIE_NAME, secure);
+}
+
+export function buildClearSessionCookies(secure: boolean): string[] {
+  return [
+    formatClearSessionCookie(SESSION_COOKIE_NAME, secure),
+    formatClearSessionCookie(FALLBACK_COOKIE_NAME, secure),
+  ];
+}
+
+function isJsonMediaType(contentType: string): boolean {
+  const mediaType = (contentType.split(";")[0] ?? "").trim().toLowerCase();
+  if (mediaType === "application/json") return true;
+  const slashIndex = mediaType.indexOf("/");
+  return slashIndex > 0 && mediaType.endsWith("+json");
+}
+
 export async function readJsonBody(
   request: Request,
   required = true,
-  maxBytes = DEFAULT_MAX_BODY_BYTES,
+  options?: number | ReadJsonBodyOptions,
 ): Promise<Record<string, unknown>> {
+  const maxBytes =
+    typeof options === "number" ? options : (options?.maxBytes ?? DEFAULT_MAX_BODY_BYTES);
+  const requireJsonContentType =
+    typeof options === "object" && options !== null
+      ? Boolean(options.requireJsonContentType)
+      : false;
+
+  const contentType = request.headers.get("content-type");
+  if (requireJsonContentType && (!contentType || !isJsonMediaType(contentType))) {
+    throw new LinkError("unsupported_media_type", "Content-Type must be application/json", {
+      status: 415,
+    });
+  }
+
   const contentLength = request.headers.get("content-length");
   if (contentLength) {
     const parsedLength = Number.parseInt(contentLength, 10);
@@ -165,11 +206,11 @@ export async function readJsonBody(
     }
   }
 
-  let rawText: string;
+  let totalBytes = 0;
+  let merged = new Uint8Array(0);
   if (request.body) {
     const reader = request.body.getReader();
     const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -181,15 +222,27 @@ export async function readJsonBody(
       }
       chunks.push(value);
     }
-    const merged = new Uint8Array(totalBytes);
+    merged = new Uint8Array(totalBytes);
     let offset = 0;
     for (const chunk of chunks) {
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    rawText = new TextDecoder().decode(merged);
-  } else {
-    rawText = "";
+  }
+
+  if (totalBytes > 0 && contentType !== null && !isJsonMediaType(contentType)) {
+    throw new LinkError("unsupported_media_type", "Content-Type must be application/json", {
+      status: 415,
+    });
+  }
+
+  let rawText = "";
+  if (totalBytes > 0) {
+    try {
+      rawText = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+    } catch {
+      throw new LinkError("invalid_request", "request body must be valid UTF-8", { status: 400 });
+    }
   }
 
   const trimmed = rawText.trim();
@@ -216,10 +269,10 @@ export async function readJsonBody(
 
 export function parseQueryParams(url: URL, exclude?: Iterable<string>): Record<string, unknown> {
   const excluded = new Set(exclude);
-  const params: Record<string, unknown> = {};
+  const params = Object.create(null) as Record<string, unknown>;
 
   for (const [key, value] of url.searchParams.entries()) {
-    if (excluded.has(key)) continue;
+    if (excluded.has(key) || DANGEROUS_KEYS.has(key)) continue;
     if (INTEGER_QUERY_PARAMS.has(key) && INTEGER_RE.test(value)) {
       const parsed = Number.parseInt(value, 10);
       if (Number.isSafeInteger(parsed)) {
@@ -233,12 +286,12 @@ export function parseQueryParams(url: URL, exclude?: Iterable<string>): Record<s
   return params;
 }
 
-export function buildCacheKey(url: URL, exclude?: Iterable<string>): string {
-  const excluded = new Set(exclude);
+export function buildCacheKey(url: URL, allowedParams?: readonly string[]): string {
+  const allowed = allowedParams ? new Set(allowedParams) : null;
   const entries: Array<[string, string]> = [];
 
   for (const [key, value] of url.searchParams.entries()) {
-    if (excluded.has(key)) continue;
+    if (allowed && !allowed.has(key)) continue;
     entries.push([key, value]);
   }
 
@@ -252,7 +305,11 @@ export function buildCacheKey(url: URL, exclude?: Iterable<string>): string {
   return `${url.pathname}?${query}`;
 }
 
-export function clientIp(request: Request): string {
+export function clientIp(request: Request, trustProxy = false): string {
+  if (!trustProxy) {
+    return "direct";
+  }
+
   const cfIp = request.headers.get("cf-connecting-ip")?.trim();
   if (cfIp) return cfIp;
 

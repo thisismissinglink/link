@@ -6,16 +6,26 @@ export type RouteHandler = (
   url: URL,
 ) => Promise<Response> | Response;
 
-interface CompiledRoute {
-  method: string;
-  segments: string[];
-  paramNames: string[];
+interface RouteEntry {
   handler: RouteHandler;
+  paramNames: string[];
+}
+
+interface TrieNode {
+  staticChildren: Map<string, TrieNode>;
+  paramChild: TrieNode | null;
+  handlers: Map<string, RouteEntry>;
+}
+
+interface MatchedLeaf {
+  handlers: Map<string, RouteEntry>;
+  capturedRawParams: string[];
 }
 
 export interface RouteMatch {
   handler: RouteHandler;
   params: Record<string, string>;
+  isHeadFallback?: boolean;
 }
 
 export interface RouteLookup {
@@ -23,9 +33,19 @@ export interface RouteLookup {
   allowedMethods: string[];
 }
 
+function createTrieNode(): TrieNode {
+  return {
+    staticChildren: new Map(),
+    paramChild: null,
+    handlers: new Map(),
+  };
+}
+
 function normalizePath(rawPath: string): string {
-  if (!rawPath || rawPath === "/") return "/";
-  const trimmed = rawPath.replace(/\/+$/, "");
+  if (!rawPath) return "/";
+  const collapsed = rawPath.replace(/\/{2,}/g, "/");
+  const withLeading = collapsed.startsWith("/") ? collapsed : `/${collapsed}`;
+  const trimmed = withLeading.replace(/\/+$/, "");
   return trimmed === "" ? "/" : trimmed;
 }
 
@@ -34,46 +54,119 @@ function splitSegments(path: string): string[] {
   return path.slice(1).split("/");
 }
 
+function parseParamName(segment: string): string | null {
+  if (segment.startsWith("{") && segment.endsWith("}") && segment.length > 2) {
+    return segment.slice(1, -1);
+  }
+  if (segment.startsWith(":") && segment.length > 1) {
+    return segment.slice(1);
+  }
+  return null;
+}
+
+function safeDecodeSegment(segment: string): string | null {
+  if (!segment.includes("%")) return segment;
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
+function decodeParams(paramNames: string[], rawValues: string[]): Record<string, string> {
+  const params: Record<string, string> = {};
+  for (let i = 0; i < paramNames.length; i++) {
+    const name = paramNames[i]!;
+    const raw = rawValues[i] ?? "";
+    try {
+      params[name] = decodeURIComponent(raw);
+    } catch {
+      throw new LinkError("invalid_request", "invalid percent-encoding in path parameter", {
+        status: 400,
+      });
+    }
+  }
+  return params;
+}
+
+function collectMatchingLeaves(
+  node: TrieNode,
+  segments: string[],
+  depth: number,
+  capturedRawParams: string[],
+  out: MatchedLeaf[],
+): void {
+  if (depth === segments.length) {
+    if (node.handlers.size > 0) {
+      out.push({
+        handlers: node.handlers,
+        capturedRawParams: capturedRawParams.slice(),
+      });
+    }
+    return;
+  }
+
+  const rawSegment = segments[depth]!;
+  const decodedStatic = safeDecodeSegment(rawSegment);
+  if (decodedStatic !== null) {
+    const staticChild = node.staticChildren.get(decodedStatic);
+    if (staticChild) {
+      collectMatchingLeaves(staticChild, segments, depth + 1, capturedRawParams, out);
+    }
+  }
+
+  if (node.paramChild) {
+    capturedRawParams.push(rawSegment);
+    collectMatchingLeaves(node.paramChild, segments, depth + 1, capturedRawParams, out);
+    capturedRawParams.pop();
+  }
+}
+
 /**
- * Minimal, zero-dependency HTTP router supporting exact paths and `{param}`
- * path segments while distinguishing 404 Not Found from 405 Method Not Allowed.
+ * Zero-dependency segment radix trie HTTP router supporting static paths,
+ * `{param}` / `:param` segments, automatic `HEAD` fallback to `GET`, and
+ * 404 vs. 405 Method Not Allowed detection across overlapping routes.
  */
 export class Router {
-  private readonly exact = new Map<string, Map<string, RouteHandler>>();
-  private readonly dynamic: CompiledRoute[] = [];
+  private readonly root: TrieNode = createTrieNode();
 
   on(method: string, pattern: string, handler: RouteHandler): this {
     const upperMethod = method.toUpperCase();
     const normalized = normalizePath(pattern);
-
-    if (!normalized.includes("{")) {
-      let methodMap = this.exact.get(normalized);
-      if (!methodMap) {
-        methodMap = new Map<string, RouteHandler>();
-        this.exact.set(normalized, methodMap);
-      }
-      methodMap.set(upperMethod, handler);
-      return this;
-    }
-
     const segments = splitSegments(normalized);
+
+    let node = this.root;
     const paramNames: string[] = [];
+
     for (const seg of segments) {
-      if (seg.startsWith("{") && seg.endsWith("}") && seg.length > 2) {
-        paramNames.push(seg.slice(1, -1));
+      const paramName = parseParamName(seg);
+      if (paramName !== null) {
+        paramNames.push(paramName);
+        if (!node.paramChild) {
+          node.paramChild = createTrieNode();
+        }
+        node = node.paramChild;
+      } else {
+        const staticKey = safeDecodeSegment(seg) ?? seg;
+        let child = node.staticChildren.get(staticKey);
+        if (!child) {
+          child = createTrieNode();
+          node.staticChildren.set(staticKey, child);
+        }
+        node = child;
       }
     }
-    this.dynamic.push({
-      method: upperMethod,
-      segments,
-      paramNames,
-      handler,
-    });
+
+    node.handlers.set(upperMethod, { handler, paramNames });
     return this;
   }
 
   get(pattern: string, handler: RouteHandler): this {
     return this.on("GET", pattern, handler);
+  }
+
+  head(pattern: string, handler: RouteHandler): this {
+    return this.on("HEAD", pattern, handler);
   }
 
   post(pattern: string, handler: RouteHandler): this {
@@ -95,62 +188,49 @@ export class Router {
   lookup(method: string, rawPathname: string): RouteLookup {
     const upperMethod = method.toUpperCase();
     const pathname = normalizePath(rawPathname);
-    const allowed = new Set<string>();
+    const segments = splitSegments(pathname);
 
-    const exactMethods = this.exact.get(pathname);
-    if (exactMethods) {
-      for (const m of exactMethods.keys()) {
+    const matchedLeaves: MatchedLeaf[] = [];
+    collectMatchingLeaves(this.root, segments, 0, [], matchedLeaves);
+
+    if (matchedLeaves.length === 0) {
+      return { allowedMethods: [] };
+    }
+
+    const allowed = new Set<string>();
+    for (const leaf of matchedLeaves) {
+      for (const m of leaf.handlers.keys()) {
         allowed.add(m);
       }
-      const handler = exactMethods.get(upperMethod);
-      if (handler) {
+    }
+    if (allowed.has("GET")) {
+      allowed.add("HEAD");
+    }
+
+    for (const leaf of matchedLeaves) {
+      const direct = leaf.handlers.get(upperMethod);
+      if (direct) {
         return {
-          match: { handler, params: {} },
+          match: {
+            handler: direct.handler,
+            params: decodeParams(direct.paramNames, leaf.capturedRawParams),
+          },
           allowedMethods: Array.from(allowed),
         };
       }
-    }
-
-    const segments = splitSegments(pathname);
-    let dynamicMatch: RouteMatch | undefined;
-
-    for (const route of this.dynamic) {
-      if (route.segments.length !== segments.length) continue;
-
-      const params: Record<string, string> = {};
-      let matched = true;
-
-      for (let i = 0; i < route.segments.length; i++) {
-        const patternSeg = route.segments[i] ?? "";
-        const actualSeg = segments[i] ?? "";
-        if (patternSeg.startsWith("{") && patternSeg.endsWith("}") && patternSeg.length > 2) {
-          const name = patternSeg.slice(1, -1);
-          try {
-            params[name] = decodeURIComponent(actualSeg);
-          } catch {
-            throw new LinkError("invalid_request", `malformed path parameter "${name}"`, {
-              status: 400,
-            });
-          }
-        } else if (patternSeg !== actualSeg) {
-          matched = false;
-          break;
+      if (upperMethod === "HEAD") {
+        const getFallback = leaf.handlers.get("GET");
+        if (getFallback) {
+          return {
+            match: {
+              handler: getFallback.handler,
+              params: decodeParams(getFallback.paramNames, leaf.capturedRawParams),
+              isHeadFallback: true,
+            },
+            allowedMethods: Array.from(allowed),
+          };
         }
       }
-
-      if (!matched) continue;
-
-      allowed.add(route.method);
-      if (!dynamicMatch && route.method === upperMethod) {
-        dynamicMatch = { handler: route.handler, params };
-      }
-    }
-
-    if (dynamicMatch) {
-      return {
-        match: dynamicMatch,
-        allowedMethods: Array.from(allowed),
-      };
     }
 
     return {

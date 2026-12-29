@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-29
+
+### Added
+
+- **Raw `Set-Cookie` preservation** on `SiteResponse` (`setCookies?: readonly string[]`) in `src/site/contracts.ts` and `FetchHttpTransport` so multi-cookie responses never require lossy comma-splitting.
+- **Media relay XSS & SSRF defenses** (`src/site/media-relay.ts`): exported `sanitizeMediaContentType()` (blocks `image/svg+xml`, HTML, JS, and XML MIME types while allowing all raster images, video, and PDFs) and `sniffMediaContentType()` (verifies PNG, JPEG, GIF, WebP, AVIF/MP4, and PDF magic bytes and downgrades mismatched or markup/script payloads to `application/octet-stream`).
+- **Modular LinkedIn social domain ops**: split the 760-line `src/site/linkedin/ops/social.ts` into focused domain modules (`notifications.ts`, `network.ts`, `messaging.ts`, `account.ts`) re-exported cleanly from `social.ts`.
+- **Shared LinkedIn normalizer & deduplication helpers** in `src/site/linkedin/common.ts`: `SEARCH_QUERY_ID`, `JOBS_DECORATION_ID`, `unwrapJobCardUnion`, `resolveSocialCounts`, `parseGraphqlPassthrough`, and `sanitizeExternalUrl`.
+
+### Changed
+
+- **HTML parser hardening** (`src/site/linkedin/ops/jobs-guest.ts`): replaced brittle regexes with a balanced HTML tag scanner that skips comments (`<!-- -->`) and `<script>`/`<style>` blocks, respects `>` inside quoted attributes, handles nested `<li>` cards, and sanitizes scraped `href` URLs.
+- **Single-chunk fast path** in `readBoundedBytes()` (`src/site/fetch-transport.ts`): avoids allocating a second copy when responses arrive in a single chunk, and cancels unread streams when `Content-Length` exceeds `maxBytes`.
+- **Base URL consistency**: replaced hardcoded `"https://www.linkedin.com"` fallbacks across LinkedIn ops and normalizers with `ctx.baseUrl`.
+
+### Fixed
+
+- **Transport & SSRF**: distinguished caller `AbortSignal` cancellations (`request_aborted`, HTTP 499, non-retryable) from upstream timeouts (`upstream_timeout`, HTTP 504, retryable); rejected embedded credentials and non-default ports in `FetchHttpTransport` and `FetchMediaRelay`; blocked all IP literals (including IPv4-mapped IPv6 and numeric/octal/hex forms) before custom `allowedHostCheck`; fixed redirect loop off-by-one and added `credentials: "omit"`; sanitized cookie/CSRF header values against `;`/`"`/`\r`/`\n` injection.
+- **LinkedIn error mapping & auth**: mapped upstream `5xx` responses to retryable `upstream_error` (instead of `contract_violation`), parsed `Retry-After` headers onto `LinkError.retryAfter`, refined `403` into `forbidden` vs `auth_required`, handled all LinkedIn checkpoint states (`CHALLENGE`, `CAPTCHA`, `TWO_STEP_VERIFICATION`, `LOCKED`, `CHANGE_PASSWORD`, `302`/`303` redirects) with `loginUrl` and without leaking raw upstream bodies, fixed RFC 6265 cookie names containing `-` and leading `_`, and imported `validateSessionOp` directly.
+- **LinkedIn business logic & normalizers**: protected `indexIncluded()` against `__proto__` prototype pollution via `Object.create(null)`, fixed `urnID()` for tuple URNs, preserved `ugcPost`/`share` URN types in `extractActivityURN()`, fixed `workplace_type` extraction in `normalizeJobCard()`, selected max-width artifacts in `imageURL()`, expanded `decodeHTML()` entities while rejecting `\0`/surrogates, fixed `jobs.tracker` stage handling for `interview`/`archived`, enforced URN validation across social ops, and replaced `link-${Date.now()}` with `crypto.randomUUID()` for `originToken`/`trackingId`.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added
@@ -72,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Optional runtime adapters** (`src/adapters/`) for Edge Fetch runtimes and Node.js 22+.
 - **CI/CD workflows** (`.github/workflows/ci.yml`, `.github/workflows/deploy.yml`) for continuous verification and automated deployment.
 
+[1.3.0]: https://github.com/thisismissinglink/link/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/thisismissinglink/link/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/thisismissinglink/link/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/thisismissinglink/link/releases/tag/v1.0.0

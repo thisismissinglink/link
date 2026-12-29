@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/thisismissinglink/link/actions/workflows/ci.yml"><img src="https://github.com/thisismissinglink/link/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/thisismissinglink/link/releases/tag/v1.0.0"><img src="https://img.shields.io/github/v/release/thisismissinglink/link?color=6366F1&label=release" alt="Release" /></a>
+    <a href="https://github.com/thisismissinglink/link/releases/latest"><img src="https://img.shields.io/github/v/release/thisismissinglink/link?color=6366F1&label=release" alt="Release" /></a>
     <img src="https://img.shields.io/badge/TypeScript-100%25-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
     <img src="https://img.shields.io/badge/dependencies-0-10B981" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/OpenAPI-3.1.0-38BDF8" alt="OpenAPI 3.1.0" />

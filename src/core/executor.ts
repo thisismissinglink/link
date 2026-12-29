@@ -7,11 +7,19 @@ import type {
   SiteCredentials,
   SiteOperation,
   SiteProvider,
+  SiteRequest,
+  SiteResponse,
 } from "../site/contracts.js";
 import type { PoolSession } from "../storage/types.js";
-import type { PoolHealth, SessionPool } from "./session-pool.js";
+import type {
+  PoolHealth,
+  SessionLease,
+  SessionOutcome,
+  SessionPoolLike,
+} from "./session-pool.js";
 
 const MAX_POOL_ATTEMPTS = 3;
+const DEFAULT_LOGIN_URL = "/v1/auth/sessions";
 
 export interface ExecuteInput {
   operation: string;
@@ -32,9 +40,10 @@ export interface ExecuteResult {
 export interface SiteExecutorOptions {
   provider: SiteProvider;
   transport: HttpTransport;
-  pool: SessionPool;
+  pool: SessionPoolLike;
   authenticator: SiteAuthenticator;
   maxPoolAttempts?: number;
+  loginUrl?: string;
   now?: () => number;
 }
 
@@ -49,16 +58,31 @@ function poolSessionToCredentials(session: PoolSession): SiteCredentials {
   return creds;
 }
 
+function buildAttemptRequest(
+  reqSpec: SiteRequest,
+  auth?: SiteCredentials,
+  proxy?: string,
+): SiteRequest {
+  return {
+    ...reqSpec,
+    ...(reqSpec.headers ? { headers: { ...reqSpec.headers } } : {}),
+    ...(reqSpec.query ? { query: { ...reqSpec.query } } : {}),
+    ...(auth ? { auth } : {}),
+    ...(proxy ? { proxy } : {}),
+  };
+}
+
 /**
  * Orchestrates site operations across the interchangeable SiteProvider,
- * HttpTransport, SessionPool, and SiteAuthenticator contracts.
+ * HttpTransport, SessionPoolLike, and SiteAuthenticator contracts.
  */
 export class SiteExecutor {
   private readonly provider: SiteProvider;
   private readonly transport: HttpTransport;
-  private readonly pool: SessionPool;
+  private readonly pool: SessionPoolLike;
   private readonly authenticator: SiteAuthenticator;
   private readonly maxPoolAttempts: number;
+  private readonly loginUrl: string;
   private readonly now: () => number;
 
   constructor(options: SiteExecutorOptions) {
@@ -67,6 +91,7 @@ export class SiteExecutor {
     this.pool = options.pool;
     this.authenticator = options.authenticator;
     this.maxPoolAttempts = Math.max(1, options.maxPoolAttempts ?? MAX_POOL_ATTEMPTS);
+    this.loginUrl = options.loginUrl ?? DEFAULT_LOGIN_URL;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -89,7 +114,7 @@ export class SiteExecutor {
       if (!input.credentials) {
         throw new LinkError("auth_required", "authentication is required", {
           status: 401,
-          loginUrl: "/v1/auth/sessions",
+          loginUrl: this.loginUrl,
         });
       }
       return this.executeSingle(
@@ -141,18 +166,14 @@ export class SiteExecutor {
 
   private async executeSingle(
     op: SiteOperation,
-    reqSpec: ReturnType<SiteOperation["buildRequest"]>,
+    reqSpec: SiteRequest,
     params: Record<string, unknown>,
     credentials: SiteCredentials | undefined,
     proxy: string | undefined,
     signal: AbortSignal | undefined,
     start: number,
   ): Promise<ExecuteResult> {
-    const req = {
-      ...reqSpec,
-      ...(credentials ? { auth: credentials } : {}),
-      ...(proxy ? { proxy } : {}),
-    };
+    const req = buildAttemptRequest(reqSpec, credentials, proxy);
     const res = await this.transport.send(req, signal);
     const data = op.parseResponse(res, params, { baseUrl: this.provider.baseUrl });
     return {
@@ -164,7 +185,7 @@ export class SiteExecutor {
 
   private async executePooled(
     op: SiteOperation,
-    reqSpec: ReturnType<SiteOperation["buildRequest"]>,
+    reqSpec: SiteRequest,
     params: Record<string, unknown>,
     signal: AbortSignal | undefined,
     start: number,
@@ -173,7 +194,18 @@ export class SiteExecutor {
     let lastError: LinkError | undefined;
 
     for (let attempt = 0; attempt < this.maxPoolAttempts; attempt++) {
-      let lease;
+      if (signal?.aborted) {
+        throw (
+          lastError ??
+          new LinkError("request_aborted", "request aborted", {
+            status: 499,
+            retryable: false,
+            ...(signal.reason !== undefined ? { cause: signal.reason } : {}),
+          })
+        );
+      }
+
+      let lease: SessionLease;
       try {
         lease = await this.pool.acquire(triedIds);
       } catch (err) {
@@ -185,28 +217,56 @@ export class SiteExecutor {
       }
 
       let released = false;
+      const releaseOnce = (outcome: SessionOutcome): void => {
+        if (!released) {
+          released = true;
+          lease.release(outcome);
+        }
+      };
+
       try {
         const creds = poolSessionToCredentials(lease.session);
-        const res = await this.transport.send(
-          {
-            ...reqSpec,
-            auth: creds,
-            ...(lease.session.proxy ? { proxy: lease.session.proxy } : {}),
-          },
-          signal,
-        );
+        const req = buildAttemptRequest(reqSpec, creds, lease.session.proxy);
+
+        let res: SiteResponse;
+        try {
+          res = await this.transport.send(req, signal);
+        } catch (sendErr) {
+          const linkErr = toLinkError(sendErr);
+          if (signal?.aborted || linkErr.code === "request_aborted") {
+            releaseOnce("cancel");
+            throw linkErr;
+          }
+          if (linkErr.code === "rate_limited") {
+            releaseOnce("rate_limited");
+            triedIds.push(lease.session.id);
+            lastError = linkErr;
+            continue;
+          }
+          if (linkErr.code === "auth_required") {
+            releaseOnce("auth_failed");
+            triedIds.push(lease.session.id);
+            lastError = linkErr;
+            continue;
+          }
+          releaseOnce("error");
+          if (linkErr.retryable) {
+            triedIds.push(lease.session.id);
+            lastError = linkErr;
+            continue;
+          }
+          throw linkErr;
+        }
 
         if (res.status === 429 || res.status === 999) {
-          lease.release("rate_limited");
-          released = true;
+          releaseOnce("rate_limited");
           triedIds.push(lease.session.id);
           lastError = new LinkError("rate_limited", `upstream returned status ${res.status}`);
           continue;
         }
 
         if (res.status === 401 || res.status === 403) {
-          lease.release("auth_failed");
-          released = true;
+          releaseOnce("auth_failed");
           triedIds.push(lease.session.id);
           lastError = new LinkError("auth_required", `upstream returned status ${res.status}`);
           continue;
@@ -214,8 +274,7 @@ export class SiteExecutor {
 
         try {
           const data = op.parseResponse(res, params, { baseUrl: this.provider.baseUrl });
-          lease.release("ok");
-          released = true;
+          releaseOnce("ok");
           return {
             operation: op.name,
             data,
@@ -223,21 +282,42 @@ export class SiteExecutor {
           };
         } catch (parseErr) {
           const linkErr = toLinkError(parseErr);
-          if (linkErr.code === "rate_limited") {
-            lease.release("rate_limited");
-          } else if (linkErr.code === "auth_required") {
-            lease.release("auth_failed");
-          } else {
-            lease.release("ok");
+          if (signal?.aborted || linkErr.code === "request_aborted") {
+            releaseOnce("cancel");
+            throw linkErr;
           }
-          released = true;
+          if (linkErr.code === "rate_limited") {
+            releaseOnce("rate_limited");
+            triedIds.push(lease.session.id);
+            lastError = linkErr;
+            continue;
+          }
+          if (linkErr.code === "auth_required") {
+            releaseOnce("auth_failed");
+            triedIds.push(lease.session.id);
+            lastError = linkErr;
+            continue;
+          }
+          if (
+            linkErr.code === "upstream_error" ||
+            linkErr.code === "upstream_timeout" ||
+            linkErr.code === "contract_violation"
+          ) {
+            releaseOnce("error");
+            if (linkErr.retryable) {
+              triedIds.push(lease.session.id);
+              lastError = linkErr;
+              continue;
+            }
+            throw linkErr;
+          }
+          releaseOnce("ok");
           throw linkErr;
         }
-      } catch (err) {
+      } finally {
         if (!released) {
           lease.release("error");
         }
-        throw toLinkError(err);
       }
     }
 

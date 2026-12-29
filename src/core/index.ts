@@ -1,8 +1,10 @@
 export {
   SessionPool,
+  type LeaseOutcome,
   type PoolHealth,
   type SessionLease,
   type SessionOutcome,
+  type SessionPoolLike,
   type SessionPoolOptions,
 } from "./session-pool.js";
 

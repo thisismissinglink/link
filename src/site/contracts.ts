@@ -26,6 +26,7 @@ export interface SiteRequest {
 export interface SiteResponse {
   status: number;
   headers: Record<string, string>;
+  readonly setCookies?: readonly string[];
   body: string;
 }
 

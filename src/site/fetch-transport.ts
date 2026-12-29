@@ -34,10 +34,10 @@ export class FetchHttpTransport implements HttpTransport {
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     this.allowHttp = options.allowHttp ?? false;
 
-    if (this.timeoutMs <= 0) {
+    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) {
       throw new LinkError("invalid_request", "transport timeoutMs must be positive");
     }
-    if (this.maxBodyBytes <= 0) {
+    if (!Number.isFinite(this.maxBodyBytes) || this.maxBodyBytes <= 0) {
       throw new LinkError("invalid_request", "transport maxBodyBytes must be positive");
     }
 
@@ -52,7 +52,9 @@ export class FetchHttpTransport implements HttpTransport {
 
   async send(req: SiteRequest, signal?: AbortSignal): Promise<SiteResponse> {
     if (signal?.aborted) {
-      throw new LinkError("upstream_timeout", "upstream request aborted", {
+      throw new LinkError("request_aborted", "request aborted by caller", {
+        status: 499,
+        retryable: false,
         cause: signal.reason,
       });
     }
@@ -79,17 +81,26 @@ export class FetchHttpTransport implements HttpTransport {
 
       const res = await this.fetchFn(targetUrl, init);
       const body = await readBoundedText(res, this.maxBodyBytes);
+      const { headers: flatHeaders, setCookies } = flattenHeaders(res.headers);
 
       return {
         status: res.status,
-        headers: flattenHeaders(res.headers),
+        headers: flatHeaders,
+        setCookies,
         body,
       };
     } catch (error) {
       if (error instanceof LinkError) {
         throw error;
       }
-      if (didTimeout() || isAbortError(error) || signal?.aborted) {
+      if (signal?.aborted && !didTimeout()) {
+        throw new LinkError("request_aborted", "request aborted by caller", {
+          status: 499,
+          retryable: false,
+          cause: error,
+        });
+      }
+      if (didTimeout()) {
         throw new LinkError("upstream_timeout", "upstream request timed out", { cause: error });
       }
       throw new LinkError("upstream_error", "upstream request failed", { cause: error });
@@ -114,6 +125,16 @@ export class FetchHttpTransport implements HttpTransport {
     const scheme = parsed.protocol.toLowerCase();
     if (scheme !== "https:" && !(this.allowHttp && scheme === "http:")) {
       throw new LinkError("invalid_request", `disallowed URL scheme "${parsed.protocol}"`);
+    }
+
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new LinkError("invalid_request", "upstream request URL must not contain credentials");
+    }
+    if (parsed.port !== "") {
+      throw new LinkError(
+        "invalid_request",
+        "upstream request URL must not specify a non-default port",
+      );
     }
 
     const host = parsed.hostname.toLowerCase();
@@ -146,23 +167,32 @@ function buildHeaders(req: SiteRequest): Headers {
   h.set("sec-fetch-site", "same-origin");
 
   if (req.auth) {
-    const liAt = req.auth.liAt.trim();
-    const cleanJsessionId = stripQuotes(req.auth.jsessionid.trim());
-    if (liAt === "" || cleanJsessionId === "") {
+    const rawLiAt = req.auth.liAt.trim();
+    const rawJsessionId = stripQuotes(req.auth.jsessionid.trim());
+    if (rawLiAt === "" || rawJsessionId === "") {
       throw new LinkError(
         "invalid_session",
         "auth credentials require non-empty li_at and JSESSIONID",
       );
     }
+    const liAt = assertSafeCookieValue(rawLiAt, "li_at");
+    const cleanJsessionId = assertSafeCookieValue(rawJsessionId, "JSESSIONID");
+
     if (req.auth.userAgent && req.auth.userAgent.trim() !== "") {
-      h.set("user-agent", req.auth.userAgent.trim());
+      const ua = req.auth.userAgent.trim();
+      if (/[\r\n\0]/.test(ua)) {
+        throw new LinkError("invalid_session", "auth userAgent contains invalid characters");
+      }
+      h.set("user-agent", ua);
     }
     const parts = [`li_at=${liAt}`, `JSESSIONID="${cleanJsessionId}"`];
-    if (req.auth.bcookie && req.auth.bcookie.trim() !== "") {
-      parts.push(`bcookie=${req.auth.bcookie.trim()}`);
+    const bcookie = sanitizeOptionalCookieValue(req.auth.bcookie, "bcookie");
+    if (bcookie !== undefined) {
+      parts.push(`bcookie=${bcookie}`);
     }
-    if (req.auth.bscookie && req.auth.bscookie.trim() !== "") {
-      parts.push(`bscookie=${req.auth.bscookie.trim()}`);
+    const bscookie = sanitizeOptionalCookieValue(req.auth.bscookie, "bscookie");
+    if (bscookie !== undefined) {
+      parts.push(`bscookie=${bscookie}`);
     }
     h.set("cookie", parts.join("; "));
     h.set("csrf-token", cleanJsessionId);
@@ -177,7 +207,12 @@ function buildHeaders(req: SiteRequest): Headers {
   return h;
 }
 
-function flattenHeaders(headers: Headers): Record<string, string> {
+interface FlattenedHeaders {
+  headers: Record<string, string>;
+  setCookies: string[];
+}
+
+function flattenHeaders(headers: Headers): FlattenedHeaders {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
     const lower = key.toLowerCase();
@@ -190,15 +225,16 @@ function flattenHeaders(headers: Headers): Record<string, string> {
     const list = getSetCookie.call(headers);
     if (Array.isArray(list) && list.length > 0) {
       out["set-cookie"] = list.join(", ");
-      return out;
+      return { headers: out, setCookies: [...list] };
     }
   }
 
   const single = headers.get("set-cookie");
   if (single !== null && single !== "") {
     out["set-cookie"] = single;
+    return { headers: out, setCookies: [single] };
   }
-  return out;
+  return { headers: out, setCookies: [] };
 }
 
 async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
@@ -220,6 +256,7 @@ export async function readBoundedBytes(
   if (contentLengthHeader) {
     const declared = Number(contentLengthHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
       onTooLarge();
     }
   }
@@ -253,7 +290,8 @@ export async function readBoundedBytes(
   }
 
   if (chunks.length === 0) return new Uint8Array(0);
-  if (chunks.length === 1) return chunks[0]!;
+  const firstChunk = chunks[0];
+  if (chunks.length === 1 && firstChunk !== undefined) return firstChunk;
 
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -304,6 +342,28 @@ export function isAbortError(error: unknown): boolean {
   return (
     error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")
   );
+}
+
+const UNSAFE_COOKIE_VALUE_RE = /[;"\r\n\x00-\x1f\x7f]/;
+
+function assertSafeCookieValue(value: string, label: string): string {
+  if (UNSAFE_COOKIE_VALUE_RE.test(value)) {
+    throw new LinkError("invalid_session", `auth credential ${label} contains invalid characters`);
+  }
+  return value;
+}
+
+function sanitizeOptionalCookieValue(raw: string | undefined, label: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1);
+    if (inner === "") return undefined;
+    assertSafeCookieValue(inner, label);
+    return `"${inner}"`;
+  }
+  return assertSafeCookieValue(trimmed, label);
 }
 
 function stripQuotes(value: string): string {

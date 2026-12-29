@@ -6,6 +6,8 @@ export {
 export {
   FetchMediaRelay,
   isAllowedMediaHost,
+  sanitizeMediaContentType,
+  sniffMediaContentType,
   type FetchMediaRelayOptions,
 } from "./media-relay.js";
 export {

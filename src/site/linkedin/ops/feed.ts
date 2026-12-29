@@ -20,6 +20,7 @@ import {
   parseJSON,
   reqString,
   resolveRef,
+  resolveSocialCounts,
   strProp,
   textOf,
   urnID,
@@ -49,7 +50,11 @@ const REACTION_TYPES: Readonly<Record<string, string>> = {
   funny: "ENTERTAINMENT",
 };
 
-function normalizeComment(raw: unknown, byUrn: Record<string, JsonRecord>) {
+function normalizeComment(
+  raw: unknown,
+  byUrn: Record<string, JsonRecord>,
+  baseUrl: string,
+) {
   const c = asRecord(resolveRef(raw, byUrn));
   if (!c) return null;
 
@@ -57,7 +62,11 @@ function normalizeComment(raw: unknown, byUrn: Record<string, JsonRecord>) {
   let author: unknown = null;
   if (commenter) {
     if (commenter["*miniProfile"] || commenter.miniProfile) {
-      author = miniProfileSummary(commenter["*miniProfile"] ?? commenter.miniProfile, byUrn);
+      author = miniProfileSummary(
+        commenter["*miniProfile"] ?? commenter.miniProfile,
+        byUrn,
+        baseUrl,
+      );
     } else {
       author = {
         name: textOf(commenter.name) || textOf(commenter.title),
@@ -72,20 +81,14 @@ function normalizeComment(raw: unknown, byUrn: Record<string, JsonRecord>) {
   const socialDetail = c["*socialDetail"]
     ? asRecord(resolveRef(c["*socialDetail"], byUrn))
     : asRecord(c.socialDetail);
-  let counts =
-    socialDetail && socialDetail.totalSocialActivityCounts
-      ? asRecord(resolveRef(socialDetail.totalSocialActivityCounts, byUrn))
-      : null;
-  if (!counts && socialDetail && socialDetail["*totalSocialActivityCounts"]) {
-    counts = asRecord(resolveRef(socialDetail["*totalSocialActivityCounts"], byUrn));
-  }
+  const socialCounts = resolveSocialCounts(socialDetail, byUrn);
 
   return {
     urn: strProp(c, "entityUrn") || strProp(c, "urn"),
     author,
     text,
     created_at: numProp(c, "createdAt"),
-    likes_count: numProp(counts, "numLikes") ?? numProp(c, "numLikes") ?? 0,
+    likes_count: socialCounts.likes_count || numProp(c, "numLikes") || 0,
   };
 }
 
@@ -110,7 +113,7 @@ export const feedOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const count = optInt(params, "count", 20, 1, 30);
       const start = optInt(params, "start", 0, 0, 1000);
@@ -120,7 +123,7 @@ export const feedOperations: SiteOperation[] = [
 
       const items = [];
       for (const raw of extractElements(payload, byUrn)) {
-        const post = normalizePost(raw, byUrn);
+        const post = normalizePost(raw, byUrn, ctx.baseUrl);
         if (post) items.push(post);
       }
       const paging = pagingInfo(payload, start, count);
@@ -145,9 +148,10 @@ export const feedOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const urn = extractActivityURN(params, "id");
+      const origin = ctx.baseUrl.replace(/\/+$/, "");
       const payload = parseJSON(res.body);
       const byUrn = indexIncluded(payload);
 
@@ -168,14 +172,14 @@ export const feedOperations: SiteOperation[] = [
         candidate = byUrn[urn] ?? null;
       }
 
-      const post = normalizePost(candidate, byUrn);
+      const post = normalizePost(candidate, byUrn, ctx.baseUrl);
       if (!post || (!post.urn && !post.text && !post.author.name)) {
         throw new LinkError("not_found", `post '${urn}' not found`);
       }
       if (!post.urn) {
         post.urn = urn;
         post.id = urnID(urn);
-        post.url = `https://www.linkedin.com/feed/update/${urn}/`;
+        post.url = `${origin}/feed/update/${urn}/`;
       }
       return post;
     },
@@ -200,7 +204,7 @@ export const feedOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const urn = extractActivityURN(params, "id");
       const count = optInt(params, "count", 20, 1, 50);
@@ -210,7 +214,7 @@ export const feedOperations: SiteOperation[] = [
 
       const items = [];
       for (const raw of extractElements(payload, byUrn)) {
-        const comment = normalizeComment(raw, byUrn);
+        const comment = normalizeComment(raw, byUrn, ctx.baseUrl);
         if (comment) items.push(comment);
       }
       const paging = pagingInfo(payload, start, count);

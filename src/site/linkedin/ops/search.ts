@@ -1,6 +1,7 @@
 import type { SiteOperation } from "../../contracts.js";
 import {
   type JsonRecord,
+  SEARCH_QUERY_ID,
   VOYAGER_HEADERS,
   asArray,
   asRecord,
@@ -20,8 +21,6 @@ import {
   textOf,
   urnID,
 } from "../common.js";
-
-const SEARCH_QUERY_ID = "voyagerSearchDashClusters.52fec77d08aa4598c8a056ca6bce6c11";
 
 interface SearchTarget {
   op: string;
@@ -91,6 +90,7 @@ interface NormalizedSearchItem {
 function normalizeEntityResult(
   raw: unknown,
   byUrn: Record<string, JsonRecord>,
+  baseUrl: string,
 ): NormalizedSearchItem | null {
   let item = asRecord(resolveRef(raw, byUrn));
   if (!item) return null;
@@ -108,7 +108,10 @@ function normalizeEntityResult(
   if (!item) return null;
 
   const title = textOf(item.title);
-  const url = strProp(item, "navigationUrl");
+  const rawUrl = strProp(item, "navigationUrl");
+  const origin = baseUrl.replace(/\/+$/, "");
+  const url =
+    rawUrl.startsWith("/") && !rawUrl.startsWith("//") ? `${origin}${rawUrl}` : rawUrl;
   const urn = strProp(item, "trackingUrn") || strProp(item, "entityUrn");
   if (!title && !url && !urn) return null;
 
@@ -127,6 +130,7 @@ function normalizeEntityResult(
 function extractSearchItems(
   payload: JsonRecord,
   byUrn: Record<string, JsonRecord>,
+  baseUrl: string,
 ): NormalizedSearchItem[] {
   const outerData = asRecord(payload.data);
   const innerData = asRecord(outerData?.data);
@@ -158,10 +162,10 @@ function extractSearchItems(
     if (!el) continue;
     if (Array.isArray(el.items)) {
       for (const it of el.items) {
-        pushNormalized(normalizeEntityResult(it, byUrn));
+        pushNormalized(normalizeEntityResult(it, byUrn, baseUrl));
       }
     } else {
-      pushNormalized(normalizeEntityResult(el, byUrn));
+      pushNormalized(normalizeEntityResult(el, byUrn, baseUrl));
     }
   }
 
@@ -174,7 +178,7 @@ function extractSearchItems(
         (inc.$type === "com.linkedin.voyager.dash.search.EntityResultViewModel" ||
           (inc.title && inc.navigationUrl))
       ) {
-        pushNormalized(normalizeEntityResult(inc, byUrn));
+        pushNormalized(normalizeEntityResult(inc, byUrn, baseUrl));
       }
     }
   }
@@ -220,7 +224,7 @@ export const searchOperations: SiteOperation[] = SEARCH_TARGETS.map((spec) => ({
       headers: cloneHeaders(VOYAGER_HEADERS),
     };
   },
-  parseResponse(res, params) {
+  parseResponse(res, params, ctx) {
     assertStatus(res);
     const q = reqString(params, "q", 240);
     const start = optInt(params, "start", 0, 0, 1000);
@@ -228,7 +232,7 @@ export const searchOperations: SiteOperation[] = SEARCH_TARGETS.map((spec) => ({
     const payload = parseJSON(res.body);
     const byUrn = indexIncluded(payload);
 
-    let items = extractSearchItems(payload, byUrn);
+    let items = extractSearchItems(payload, byUrn, ctx.baseUrl);
     if (items.length > count) items = items.slice(0, count);
 
     const paging = pagingInfo(payload, start, count);

@@ -12,6 +12,7 @@ import {
   optNumericID,
   optString,
   reqNumericID,
+  sanitizeExternalUrl,
   stripTags,
 } from "../common.js";
 
@@ -69,16 +70,168 @@ interface HtmlElement {
   end: number;
 }
 
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+interface HtmlTagToken {
+  kind: "open" | "close";
+  name: string;
+  rawName: string;
+  raw: string;
+  selfClosing: boolean;
+  start: number;
+  end: number;
+}
+
+function findTagEnd(html: string, tagStart: number): number {
+  let quote = "";
+  for (let i = tagStart + 1; i < html.length; i++) {
+    const ch = html[i]!;
+    if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i + 1;
+    }
+  }
+  return -1;
+}
+
+function findRawCloseEnd(html: string, tagName: string, contentStart: number): number {
+  const closeRe = new RegExp(`</${tagName}(?:\\s[^>]*)?>`, "ig");
+  closeRe.lastIndex = contentStart;
+  const m = closeRe.exec(html);
+  return m ? m.index + m[0].length : html.length;
+}
+
+function nextHtmlTag(html: string, startPos: number): HtmlTagToken | null {
+  let pos = startPos;
+  while (pos < html.length) {
+    const lt = html.indexOf("<", pos);
+    if (lt === -1) return null;
+
+    if (html.startsWith("<!--", lt)) {
+      const commentEnd = html.indexOf("-->", lt + 4);
+      pos = commentEnd === -1 ? html.length : commentEnd + 3;
+      continue;
+    }
+
+    const nextCh = html[lt + 1];
+    if (nextCh === "!" || nextCh === "?") {
+      const declEnd = findTagEnd(html, lt);
+      pos = declEnd === -1 ? html.length : declEnd;
+      continue;
+    }
+
+    const isClose = nextCh === "/";
+    const nameStart = lt + (isClose ? 2 : 1);
+    let nameEnd = nameStart;
+    while (nameEnd < html.length && /[a-zA-Z0-9:-]/.test(html[nameEnd]!)) {
+      nameEnd++;
+    }
+    const rawName = html.slice(nameStart, nameEnd);
+    const boundary = html[nameEnd];
+    if (
+      !rawName ||
+      !/[a-zA-Z]/.test(rawName[0]!) ||
+      (boundary !== undefined && !/[\s/>]/.test(boundary))
+    ) {
+      pos = lt + 1;
+      continue;
+    }
+
+    const tagEnd = findTagEnd(html, lt);
+    if (tagEnd === -1) return null;
+
+    const raw = html.slice(lt, tagEnd);
+    const name = rawName.toLowerCase();
+    const selfClosing = !isClose && /\/\s*>$/.test(raw);
+
+    if (!isClose && !selfClosing && (name === "script" || name === "style")) {
+      pos = findRawCloseEnd(html, name, tagEnd);
+      continue;
+    }
+
+    return {
+      kind: isClose ? "close" : "open",
+      name,
+      rawName,
+      raw,
+      selfClosing,
+      start: lt,
+      end: tagEnd,
+    };
+  }
+  return null;
+}
+
+function findMatchingClose(
+  html: string,
+  targetName: string,
+  startCursor: number,
+): { innerEnd: number; outerEnd: number } | null {
+  let cursor = startCursor;
+  let depth = 1;
+  while (cursor < html.length) {
+    const token = nextHtmlTag(html, cursor);
+    if (!token) break;
+    cursor = token.end;
+    if (token.name !== targetName) continue;
+    if (token.kind === "open") {
+      if (!token.selfClosing) depth++;
+    } else {
+      depth--;
+      if (depth === 0) {
+        return { innerEnd: token.start, outerEnd: token.end };
+      }
+    }
+  }
+  return null;
 }
 
 function extractAttr(tagHtml: string, attrName: string): string {
   if (!tagHtml) return "";
-  const re = new RegExp(`\\b${escapeRegex(attrName)}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
-  const m = re.exec(tagHtml);
-  if (!m) return "";
-  return decodeHTML(m[1] !== undefined ? m[1] : (m[2] ?? "")).trim();
+  const target = attrName.toLowerCase();
+  const len = tagHtml.length;
+  let i = tagHtml.startsWith("<") ? 1 : 0;
+  while (i < len && !/[\s/>]/.test(tagHtml[i]!)) i++;
+
+  while (i < len) {
+    while (i < len && /[\s/]/.test(tagHtml[i]!)) i++;
+    if (i >= len || tagHtml[i] === ">") break;
+
+    const nameStart = i;
+    while (i < len && !/[\s=/>]/.test(tagHtml[i]!)) i++;
+    const name = tagHtml.slice(nameStart, i);
+
+    while (i < len && /\s/.test(tagHtml[i]!)) i++;
+    let val = "";
+    if (tagHtml[i] === "=") {
+      i++;
+      while (i < len && /\s/.test(tagHtml[i]!)) i++;
+      const quote = tagHtml[i];
+      if (quote === '"' || quote === "'") {
+        i++;
+        const valStart = i;
+        while (i < len && tagHtml[i] !== quote) i++;
+        val = tagHtml.slice(valStart, i);
+        if (i < len && tagHtml[i] === quote) i++;
+      } else {
+        const valStart = i;
+        while (i < len && !/[\s/>]/.test(tagHtml[i]!)) i++;
+        val = tagHtml.slice(valStart, i);
+      }
+    }
+
+    if (name.toLowerCase() === target) {
+      return decodeHTML(val).trim();
+    }
+  }
+  return "";
+}
+
+function hasClass(openTag: string, className: string): boolean {
+  const clsAttr = extractAttr(openTag, "class");
+  if (!clsAttr) return false;
+  return clsAttr.split(/\s+/).includes(className);
 }
 
 function extractElementByClass(
@@ -87,52 +240,46 @@ function extractElementByClass(
   startFrom = 0,
 ): HtmlElement | null {
   if (!html) return null;
-  const cls = escapeRegex(className);
-  const openRe = new RegExp(
-    `<([a-zA-Z][a-zA-Z0-9]*)\\b[^>]*\\bclass\\s*=\\s*(?:"[^"]*\\b${cls}\\b[^"]*"|'[^']*\\b${cls}\\b[^']*')[^>]*>`,
-    "ig",
-  );
-  openRe.lastIndex = startFrom;
-  const openMatch = openRe.exec(html);
-  if (!openMatch || !openMatch[1]) return null;
+  let cursor = startFrom;
+  let openToken: HtmlTagToken | null = null;
 
-  const tagName = openMatch[1];
-  const openTag = openMatch[0];
-  const contentStart = openMatch.index + openTag.length;
+  while (cursor < html.length) {
+    const token = nextHtmlTag(html, cursor);
+    if (!token) return null;
+    cursor = token.end;
+    if (token.kind === "open" && hasClass(token.raw, className)) {
+      openToken = token;
+      break;
+    }
+  }
+  if (!openToken) return null;
 
-  if (/\/\s*>$/.test(openTag)) {
-    return { tagName, openTag, innerHTML: "", start: openMatch.index, end: contentStart };
+  if (openToken.selfClosing) {
+    return {
+      tagName: openToken.rawName,
+      openTag: openToken.raw,
+      innerHTML: "",
+      start: openToken.start,
+      end: openToken.end,
+    };
   }
 
-  const tagRe = new RegExp(`<(/?)(${escapeRegex(tagName)})\\b[^>]*>`, "ig");
-  tagRe.lastIndex = contentStart;
-  let depth = 1;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(html)) !== null) {
-    const isClose = m[1] === "/";
-    const fullTag = m[0];
-    if (!isClose && /\/\s*>$/.test(fullTag)) continue;
-    if (isClose) {
-      depth--;
-      if (depth === 0) {
-        return {
-          tagName,
-          openTag,
-          innerHTML: html.slice(contentStart, m.index),
-          start: openMatch.index,
-          end: m.index + fullTag.length,
-        };
-      }
-    } else {
-      depth++;
-    }
+  const closed = findMatchingClose(html, openToken.name, cursor);
+  if (closed) {
+    return {
+      tagName: openToken.rawName,
+      openTag: openToken.raw,
+      innerHTML: html.slice(openToken.end, closed.innerEnd),
+      start: openToken.start,
+      end: closed.outerEnd,
+    };
   }
 
   return {
-    tagName,
-    openTag,
-    innerHTML: html.slice(contentStart),
-    start: openMatch.index,
+    tagName: openToken.rawName,
+    openTag: openToken.raw,
+    innerHTML: html.slice(openToken.end),
+    start: openToken.start,
     end: html.length,
   };
 }
@@ -154,23 +301,57 @@ function extractFirstTag(
   tagName: string,
 ): { openTag: string; innerHTML: string } | null {
   if (!html) return null;
-  const re = new RegExp(
-    `<${escapeRegex(tagName)}\\b([^>]*)>([\\s\\S]*?)<\\/${escapeRegex(tagName)}\\s*>`,
-    "i",
-  );
-  const m = re.exec(html);
-  if (!m) return null;
-  return { openTag: `<${tagName}${m[1] ?? ""}>`, innerHTML: m[2] ?? "" };
+  const target = tagName.toLowerCase();
+  let cursor = 0;
+  let openToken: HtmlTagToken | null = null;
+
+  while (cursor < html.length) {
+    const token = nextHtmlTag(html, cursor);
+    if (!token) return null;
+    cursor = token.end;
+    if (token.kind === "open" && token.name === target) {
+      openToken = token;
+      break;
+    }
+  }
+  if (!openToken) return null;
+
+  if (openToken.selfClosing) {
+    return { openTag: openToken.raw, innerHTML: "" };
+  }
+
+  const closed = findMatchingClose(html, target, cursor);
+  if (!closed) return null;
+  return { openTag: openToken.raw, innerHTML: html.slice(openToken.end, closed.innerEnd) };
 }
 
 function splitGuestJobCards(html: string): string[] {
   const cards: string[] = [];
-  const liRe = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = liRe.exec(html)) !== null) {
-    const inner = m[1] ?? "";
-    if (inner.includes("urn:li:jobPosting:") || inner.includes("base-search-card")) {
-      cards.push(inner);
+  let cursor = 0;
+  let liDepth = 0;
+  let cardContentStart = -1;
+
+  while (cursor < html.length) {
+    const token = nextHtmlTag(html, cursor);
+    if (!token) break;
+    cursor = token.end;
+
+    if (token.name !== "li") continue;
+    if (token.kind === "open") {
+      if (token.selfClosing) continue;
+      if (liDepth === 0) {
+        cardContentStart = token.end;
+      }
+      liDepth++;
+    } else if (liDepth > 0) {
+      liDepth--;
+      if (liDepth === 0 && cardContentStart !== -1) {
+        const inner = html.slice(cardContentStart, token.start);
+        if (inner.includes("urn:li:jobPosting:") || inner.includes("base-search-card")) {
+          cards.push(inner);
+        }
+        cardContentStart = -1;
+      }
     }
   }
   if (cards.length > 0) return cards;
@@ -181,10 +362,13 @@ function splitGuestJobCards(html: string): string[] {
   return cards;
 }
 
-function parseGuestSearchCard(cardHtml: string) {
+function parseGuestSearchCard(cardHtml: string, baseUrl: string) {
+  const origin = baseUrl.replace(/\/+$/, "");
   const urnMatch = /data-entity-urn\s*=\s*["']urn:li:jobPosting:(\d+)["']/i.exec(cardHtml);
   const fullLinkEl = extractElementByClass(cardHtml, "base-card__full-link");
-  let url = fullLinkEl ? extractAttr(fullLinkEl.openTag, "href") : "";
+  let url = fullLinkEl
+    ? sanitizeExternalUrl(extractAttr(fullLinkEl.openTag, "href"), baseUrl)
+    : "";
 
   let id = urnMatch?.[1] ?? "";
   if (!id && url) {
@@ -204,7 +388,9 @@ function parseGuestSearchCard(cardHtml: string) {
   let companyUrl = "";
   if (subtitleEl) {
     const compAnchor = extractFirstTag(subtitleEl.innerHTML, "a");
-    if (compAnchor) companyUrl = extractAttr(compAnchor.openTag, "href");
+    if (compAnchor) {
+      companyUrl = sanitizeExternalUrl(extractAttr(compAnchor.openTag, "href"), baseUrl);
+    }
   }
 
   const locationEl = extractElementByClass(cardHtml, "job-search-card__location");
@@ -214,7 +400,7 @@ function parseGuestSearchCard(cardHtml: string) {
   const postedAt = timeTag ? extractAttr(timeTag.openTag, "datetime") : "";
   const postedLabel = timeTag ? cleanText(stripTags(timeTag.innerHTML)) : "";
 
-  if (!url) url = `https://www.linkedin.com/jobs/view/${id}/`;
+  if (!url) url = `${origin}/jobs/view/${id}/`;
 
   return {
     id,
@@ -259,13 +445,13 @@ export const jobsGuestOperations: SiteOperation[] = [
         headers: cloneHeaders(GUEST_HTML_HEADERS),
       };
     },
-    parseResponse(res, params) {
-      assertStatus(res);
+    parseResponse(res, params, ctx) {
+      assertStatus(res, { allowHtml: true });
       const start = optInt(params, "start", 0, 0, 975);
       const html = typeof res.body === "string" ? res.body : "";
       const items = [];
       for (const card of splitGuestJobCards(html)) {
-        const parsed = parseGuestSearchCard(card);
+        const parsed = parseGuestSearchCard(card, ctx.baseUrl);
         if (parsed) items.push(parsed);
       }
       return { items, start, count: items.length };
@@ -284,7 +470,7 @@ export const jobsGuestOperations: SiteOperation[] = [
       };
     },
     parseResponse(res, params, ctx) {
-      assertStatus(res);
+      assertStatus(res, { allowHtml: true });
       const id = reqNumericID(params, "id");
       const html = typeof res.body === "string" ? res.body : "";
       if (html.trim() === "") {
@@ -298,7 +484,9 @@ export const jobsGuestOperations: SiteOperation[] = [
 
       const companyEl = extractElementByClass(html, "topcard__org-name-link");
       let company = companyEl ? cleanText(stripTags(companyEl.innerHTML)) : "";
-      const companyUrl = companyEl ? extractAttr(companyEl.openTag, "href") : "";
+      const companyUrl = companyEl
+        ? sanitizeExternalUrl(extractAttr(companyEl.openTag, "href"), ctx.baseUrl)
+        : "";
 
       if (!company) {
         const sublineEl = extractElementByClass(html, "top-card-layout__first-subline");
@@ -336,10 +524,12 @@ export const jobsGuestOperations: SiteOperation[] = [
       }
 
       const topLinkEl = extractElementByClass(html, "topcard__link");
-      let url = topLinkEl ? extractAttr(topLinkEl.openTag, "href") : "";
+      let url = topLinkEl
+        ? sanitizeExternalUrl(extractAttr(topLinkEl.openTag, "href"), ctx.baseUrl)
+        : "";
       if (!url) {
-        const base = ctx?.baseUrl || "https://www.linkedin.com";
-        url = `${base}/jobs/view/${id}/`;
+        const origin = (ctx?.baseUrl || "https://www.linkedin.com").replace(/\/+$/, "");
+        url = `${origin}/jobs/view/${id}/`;
       }
 
       return {

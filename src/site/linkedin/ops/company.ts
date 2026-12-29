@@ -1,7 +1,9 @@
 import { LinkError } from "../../../errors.js";
 import type { SiteOperation } from "../../contracts.js";
 import {
+  JOBS_DECORATION_ID,
   type JsonRecord,
+  SEARCH_QUERY_ID,
   VOYAGER_HEADERS,
   asArray,
   asRecord,
@@ -23,12 +25,11 @@ import {
   resolveRef,
   strProp,
   textOf,
+  unwrapJobCardUnion,
   urnID,
 } from "../common.js";
 
 const ORG_DECORATION_ID = "com.linkedin.voyager.deco.organization.web.WebFullCompanyMain-12";
-const JOBS_DECORATION_ID = "com.linkedin.voyager.dash.deco.jobs.search.JobSearchCardsCollection-220";
-const SEARCH_QUERY_ID = "voyagerSearchDashClusters.52fec77d08aa4598c8a056ca6bce6c11";
 
 function findOrgEntity(
   payload: JsonRecord,
@@ -80,9 +81,10 @@ function makeOrgOp(name: string, kind: "company" | "school", description: string
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const slug = reqSlug(params, "slug");
+      const origin = ctx.baseUrl.replace(/\/+$/, "");
       const payload = parseJSON(res.body);
       const byUrn = indexIncluded(payload);
       const org = findOrgEntity(payload, byUrn);
@@ -128,7 +130,7 @@ function makeOrgOp(name: string, kind: "company" | "school", description: string
         headquarters: formatAddress(org.headquarter),
         founded_year: numProp(foundedOn, "year"),
         specialities: Array.isArray(org.specialities) ? org.specialities : [],
-        url: `https://www.linkedin.com${pathPrefix}${universalName}/`,
+        url: `${origin}${pathPrefix}${universalName}/`,
         logo_url: imageURL(logo?.image),
       };
     },
@@ -179,7 +181,7 @@ export const companyOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const companyId = reqAliasNumericID(params, "company_id", "id");
       const count = optInt(params, "count", 25, 1, 50);
@@ -190,9 +192,8 @@ export const companyOperations: SiteOperation[] = [
       const items = [];
       for (const raw of extractElements(payload, byUrn)) {
         const el = asRecord(raw);
-        const union = asRecord(el?.jobCardUnion);
-        const cardRef = union?.["*jobPostingCard"] ?? union?.jobPostingCard;
-        const job = normalizeJobCard(cardRef ? resolveRef(cardRef, byUrn) : el, byUrn);
+        const card = el ? unwrapJobCardUnion(el, byUrn) : undefined;
+        const job = normalizeJobCard(card, byUrn, ctx.baseUrl);
         if (job) items.push(job);
       }
       const paging = pagingInfo(payload, start, count);
@@ -225,12 +226,13 @@ export const companyOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const companyId = reqAliasNumericID(params, "company_id", "id");
       const count = optInt(params, "count", 10, 1, 50);
       const start = optInt(params, "start", 0, 0, 1000);
       const payload = parseJSON(res.body);
+      const origin = ctx.baseUrl.replace(/\/+$/, "");
 
       const items: Array<{
         urn: string;
@@ -247,12 +249,15 @@ export const companyOperations: SiteOperation[] = [
           (inc.$type === "com.linkedin.voyager.dash.search.EntityResultViewModel" ||
             (inc.title && inc.navigationUrl))
         ) {
+          const rawUrl = strProp(inc, "navigationUrl");
+          const url =
+            rawUrl.startsWith("/") && !rawUrl.startsWith("//") ? `${origin}${rawUrl}` : rawUrl;
           items.push({
             urn: strProp(inc, "trackingUrn") || strProp(inc, "entityUrn"),
             title: textOf(inc.title),
             subtitle: textOf(inc.primarySubtitle),
             location: textOf(inc.secondarySubtitle),
-            url: strProp(inc, "navigationUrl"),
+            url,
           });
         }
       }
@@ -287,7 +292,7 @@ export const companyOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const slug = reqSlug(params, "slug");
       const count = optInt(params, "count", 10, 1, 30);
@@ -297,7 +302,7 @@ export const companyOperations: SiteOperation[] = [
 
       const items = [];
       for (const raw of extractElements(payload, byUrn)) {
-        const post = normalizePost(raw, byUrn);
+        const post = normalizePost(raw, byUrn, ctx.baseUrl);
         if (post) items.push(post);
       }
       const paging = pagingInfo(payload, start, count);

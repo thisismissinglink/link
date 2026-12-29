@@ -134,9 +134,10 @@ export const profileOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const target = reqSlugOrUrn(params, "slug");
+      const origin = ctx.baseUrl.replace(/\/+$/, "");
       const payload = parseJSON(res.body);
       const byUrn = indexIncluded(payload);
       const profile = findProfileEntity(payload, byUrn) ?? asRecord(payload.data);
@@ -198,7 +199,7 @@ export const profileOperations: SiteOperation[] = [
         summary: textOf(profile.summary),
         location: extractLocation(profile, byUrn),
         industry,
-        profile_url: `https://www.linkedin.com/in/${publicId}/`,
+        profile_url: publicId ? `${origin}/in/${publicId}/` : "",
         avatar_url: imageURL(profilePicture?.displayImageReference),
         positions,
         educations,
@@ -408,7 +409,7 @@ export const profileOperations: SiteOperation[] = [
         headers: cloneHeaders(VOYAGER_HEADERS),
       };
     },
-    parseResponse(res, params) {
+    parseResponse(res, params, ctx) {
       assertStatus(res);
       const slug = reqSlug(params, "slug");
       const count = optInt(params, "count", 10, 1, 30);
@@ -418,7 +419,7 @@ export const profileOperations: SiteOperation[] = [
 
       const items = [];
       for (const raw of extractElements(payload, byUrn)) {
-        const post = normalizePost(raw, byUrn);
+        const post = normalizePost(raw, byUrn, ctx.baseUrl);
         if (post) items.push(post);
       }
 

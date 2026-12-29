@@ -28,7 +28,7 @@ interface EndpointDef {
   rawContent?: Record<string, unknown>;
 }
 
-const DEFAULT_API_VERSION = "1.3.0";
+const DEFAULT_API_VERSION = "1.3.1";
 
 const AUTH_SECURITY = [{ BearerAuth: [] }, { CookieAuth: [] }];
 const OPTIONAL_AUTH_SECURITY = [{}, { BearerAuth: [] }, { CookieAuth: [] }];
